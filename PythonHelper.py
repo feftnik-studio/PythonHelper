@@ -9,12 +9,19 @@ import zipfile
 import threading
 import subprocess
 import webbrowser
+import urllib.request
+import urllib.error
 from datetime import datetime
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 import socketserver
 
-# ============ КОНФИГ ============
+
+__version__ = "1.1"
+GITHUB_REPO = "feftnik-studio/PythonHelper"
+GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
+
+
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -62,12 +69,13 @@ STATE = {
     "pending_install_prompt": None,
     "process": None,
     "lock": threading.Lock(),
+    "update_info": None,  # {"latest": "...", "url": "..."}
 }
 
 DEFAULT_SAVE_DIR = os.path.join(os.path.expanduser("~"), "PythonHelper_Output")
 
 
-# ============ УТИЛИТЫ ============
+
 def log(text, tag=None):
     with STATE["lock"]:
         STATE["log_lines"].append({"text": text, "tag": tag})
@@ -131,8 +139,27 @@ def safe_dirname(s):
     s = re.sub(r"[^\w\-. ]+", "_", s, flags=re.UNICODE).strip()
     return s or "my_script"
 
+def check_github_update():
+    """尝试从 GitHub 获取最新 Release，并与当前版本比较。"""
+    api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+    try:
+        req = urllib.request.Request(api_url, headers={"User-Agent": f"PythonHelper/{__version__}"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            tag = data.get("tag_name", "")
+            if tag.startswith("v"):
+                tag = tag[1:]
+            if tag and tag != __version__:
+               
+                return {"latest": tag, "url": data.get("html_url", GITHUB_URL)}
+    except Exception:
+        pass
+    return None
 
-# ============ HTML/CSS/JS ============
+
+
 INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -192,6 +219,10 @@ body{
   padding:14px 18px;font-size:11px;color:var(--overlay);
   border-top:1px solid #11111b;line-height:1.6;
 }
+.update-link{
+  color:var(--yellow);text-decoration:none;display:block;margin-top:6px;
+}
+.update-link:hover{text-decoration:underline}
 
 /* ===== MAIN ===== */
 .main{flex:1;display:flex;flex-direction:column;overflow:hidden}
@@ -461,7 +492,7 @@ textarea.deps::placeholder{color:var(--overlay)}
       <div class="brand-logo">🐍</div>
       <div>
         <div class="brand-name">PythonHelper</div>
-        <div class="brand-ver">v2.0 · web</div>
+        <div class="brand-ver">v__VERSION__ · web</div>
       </div>
     </div>
     <nav class="nav">
@@ -475,6 +506,9 @@ textarea.deps::placeholder{color:var(--overlay)}
     <div class="sidebar-footer">
       Локальный сервер · 127.0.0.1<br>
       Все данные не покидают ваш ПК
+      <a class="update-link" id="updateLink" style="display:none" href="#" target="_blank">
+        ⬆ Доступно обновление
+      </a>
     </div>
   </aside>
 
@@ -499,6 +533,7 @@ textarea.deps::placeholder{color:var(--overlay)}
           <button class="btn mauve" onclick="pickFile('zip')">🗜️ Архив .zip</button>
           <button class="btn yellow" id="checkBtn" onclick="checkDeps()">🧩 Проверить зависимости</button>
           <button class="btn green" id="runBtn" onclick="runScript()" disabled>▶ Запустить</button>
+          <button class="btn red" id="stopBtn" onclick="stopScript()" disabled>⏹ Остановить</button>
           <button class="btn peach" onclick="clearConsole()">🧹 Очистить</button>
         </div>
 
@@ -537,6 +572,9 @@ textarea.deps::placeholder{color:var(--overlay)}
 
             <div class="field">
               <label>Код скрипта</label>
+              <div style="margin-bottom:8px;display:flex;gap:8px">
+                <button class="btn ghost" onclick="importToEditor()">📂 Добавить файл в редактор</button>
+              </div>
               <div class="code-wrap">
                 <div class="line-numbers" id="lineNumbers">1</div>
                 <textarea class="code-area" id="cr_code" spellcheck="false"
@@ -635,6 +673,7 @@ lxml"></textarea>
 
 <div class="toast" id="toast"></div>
 <input type="file" id="fileInput" style="display:none">
+<input type="file" id="importFileInput" style="display:none" accept=".py,.txt">
 
 <script>
 const state = {
@@ -862,17 +901,36 @@ async function confirmScript(){
   }
 }
 
-/* ===== Run ===== */
+/* ===== Run / Stop ===== */
 async function runScript(){
   if(!state.scriptSelected){ toast('Сначала выберите файл', 'warn'); return; }
   clearConsole();
   addLine('▶ Запуск скрипта...', 'info');
   setStatus('Выполняется...', 'yellow', true);
+  document.getElementById('runBtn').disabled = true;
+  document.getElementById('stopBtn').disabled = false;
   const res = await api('/api/run', {method:'POST'});
   if(!res.ok){
     toast(res.error || 'Ошибка запуска', 'error');
     setStatus('Ошибка', 'red', false);
+    document.getElementById('runBtn').disabled = false;
+    document.getElementById('stopBtn').disabled = true;
   }
+}
+
+async function stopScript(){
+  document.getElementById('stopBtn').disabled = true;
+  addLine('⏹ Остановка скрипта...', 'warn');
+  setStatus('Остановка...', 'yellow', true);
+  const res = await api('/api/stop', {method:'POST'});
+  if(res.ok){
+    addLine('✓ Скрипт остановлен', 'success');
+    setStatus('Остановлен', 'yellow', false);
+  } else {
+    addLine('✗ ' + (res.error || 'Не удалось остановить'), 'error');
+    setStatus('Ошибка', 'red', false);
+  }
+  document.getElementById('runBtn').disabled = false;
 }
 
 function confirmDialog(title, text){
@@ -902,6 +960,11 @@ async function poll(){
       state.lastLogCount = res.log_lines.length;
     }
     if(res.status) setStatus(res.status, res.status_color || 'green', res.busy || false);
+
+    // 控制按钮状态
+    const running = res.busy && res.status && res.status.includes('Выполняется');
+    document.getElementById('runBtn').disabled = running || !state.scriptSelected;
+    document.getElementById('stopBtn').disabled = !running;
 
     if(res.pending_install_prompt && !state._installPromptShown){
       state._installPromptShown = true;
@@ -976,7 +1039,7 @@ function refreshPreview(){
   document.getElementById(id).addEventListener('input', refreshPreview);
 });
 
-/* Pick dir — используется серверное диалоговое окно */
+/* Pick dir */
 async function pickDir(){
   toast('Открываю диалог выбора папки на сервере...', 'warn');
   const res = await api('/api/pick-dir', {method:'POST'});
@@ -1023,6 +1086,23 @@ async function buildZip(){
   }
 }
 
+/* ===== Import file into editor ===== */
+function importToEditor(){
+  const input = document.getElementById('importFileInput');
+  input.value = '';
+  input.onchange = async (e) => {
+    const file = e.target.files[0];
+    if(!file) return;
+    const text = await file.text();
+    const current = codeArea.value;
+    const sep = current && !current.endsWith('\n') ? '\n\n' : '\n';
+    codeArea.value = current + sep + '# --- из ' + file.name + ' ---\n' + text;
+    updateLineNumbers();
+    toast('Файл добавлен в редактор', 'success');
+  };
+  input.click();
+}
+
 /* Init */
 (async function init(){
   updateLineNumbers();
@@ -1033,14 +1113,20 @@ async function buildZip(){
     if(info.has_script){
       updateFileCard(info.name, info.display_path, info.kind === 'zip' ? '🗜️' : '📄');
     }
+    if(info.update_info){
+      const link = document.getElementById('updateLink');
+      link.style.display = 'block';
+      link.textContent = '⬆ Доступно обновление v' + info.update_info.latest;
+      link.href = info.update_info.url || '#';
+    }
   }catch(e){}
 })();
 </script>
 </body>
-</html>"""
+</html>""".replace("__VERSION__", __version__)
 
 
-# ============ HTTP SERVER ============
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
@@ -1089,7 +1175,7 @@ class Handler(BaseHTTPRequestHandler):
             }
         return result
 
-    # ---------- GET ----------
+
     def do_GET(self):
         p = urlparse(self.path).path
         if p in ("/", "/index.html"):
@@ -1098,11 +1184,13 @@ class Handler(BaseHTTPRequestHandler):
             with STATE["lock"]:
                 sp = STATE["script_path"]
                 self._json({
+                    "version": __version__,
                     "has_script": bool(sp),
                     "name": os.path.basename(sp) if sp else "",
                     "display_path": sp or "",
                     "kind": "zip" if STATE.get("temp_dir") else "py",
                     "default_dir": DEFAULT_SAVE_DIR,
+                    "update_info": STATE.get("update_info"),
                 })
         elif p == "/api/poll":
             with STATE["lock"]:
@@ -1116,7 +1204,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._json({"error": "not found"}, 404)
 
-    # ---------- POST ----------
+    
     def do_POST(self):
         p = urlparse(self.path).path
         try:
@@ -1124,6 +1212,7 @@ class Handler(BaseHTTPRequestHandler):
             elif p == "/api/check-deps":    self._check_deps()
             elif p == "/api/install":       self._install()
             elif p == "/api/run":           self._run()
+            elif p == "/api/stop":          self._stop()
             elif p == "/api/clear-log":
                 with STATE["lock"]: STATE["log_lines"] = []
                 self._json({"ok": True})
@@ -1137,7 +1226,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._json({"ok": False, "error": str(e)}, 500)
 
-    # ---------- upload ----------
+    
     def _upload(self):
         parts = self._read_multipart()
         if "file" not in parts:
@@ -1237,6 +1326,8 @@ class Handler(BaseHTTPRequestHandler):
     def _run(self):
         if not STATE.get("script_path"):
             self._json({"ok": False, "error": "Скрипт не выбран"}, 400); return
+        if STATE.get("process"):
+            self._json({"ok": False, "error": "Уже выполняется"}, 400); return
         with STATE["lock"]: STATE["log_lines"] = []
         set_status("Выполняется...", "yellow", True)
 
@@ -1274,6 +1365,23 @@ class Handler(BaseHTTPRequestHandler):
         threading.Thread(target=runner, daemon=True).start()
         self._json({"ok": True})
 
+    def _stop(self):
+        proc = STATE.get("process")
+        if not proc or proc.poll() is not None:
+            self._json({"ok": False, "error": "Нет активного процесса"}, 400); return
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            STATE["process"] = None
+            log("✓ Процесс остановлен", "success")
+            set_status("Остановлен", "yellow", False)
+            self._json({"ok": True})
+        except Exception as e:
+            self._json({"ok": False, "error": str(e)}, 500)
+
     def _select_script(self):
         data = self._read_json()
         rel = data.get("path", "")
@@ -1288,9 +1396,8 @@ class Handler(BaseHTTPRequestHandler):
         self._activate(full, base)
         self._json({"ok": True, "name": os.path.basename(full), "display_path": rel})
 
-    # ---------- Creator: выбор папки ----------
+
     def _pick_dir(self):
-        # Пытаемся открыть нативный диалог на сервере (Windows)
         if sys.platform == "win32":
             try:
                 script = (
@@ -1314,7 +1421,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
         self._json({"ok": False, "error": "Диалог доступен только на Windows — введите путь вручную"})
 
-    # ---------- Creator: сборка ZIP ----------
+
     def _build_zip(self):
         data = self._read_json()
         name = safe_dirname(data.get("name", "my_script"))
@@ -1331,14 +1438,11 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._json({"ok": False, "error": f"Не удалось создать папку: {e}"}, 400); return
 
-        # депсы
         deps_lines = [ln.strip() for ln in deps_raw.splitlines() if ln.strip()]
         req_txt = "\n".join(deps_lines) + ("\n" if deps_lines else "")
 
-        # имя архива
         zip_name = f"{name}.zip"
         zip_path = os.path.join(target_dir, zip_name)
-        # чтобы не перезаписывать — добавляем суффикс
         base, ext = os.path.splitext(zip_path)
         i = 1
         while os.path.exists(zip_path):
@@ -1350,10 +1454,9 @@ class Handler(BaseHTTPRequestHandler):
                 zf.writestr(f"{name}.py", code)
                 if req_txt:
                     zf.writestr("requirements.txt", req_txt)
-                # README
                 readme = (
                     f"# {name}\n\n"
-                    f"Сгенерировано PythonHelper {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+                    f"Сгенерировано PythonHelper v{__version__} {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
                     f"## Установка зависимостей\n"
                     f"```\npip install -r requirements.txt\n```\n\n"
                     f"## Запуск\n"
@@ -1372,11 +1475,21 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
 
 
 def main():
+    # 检查更新（在后台，不阻塞启动）
+    def update_checker():
+        info = check_github_update()
+        if info:
+            with STATE["lock"]:
+                STATE["update_info"] = info
+            print(f"  ⬆ Доступно обновление: v{info['latest']}")
+    threading.Thread(target=update_checker, daemon=True).start()
+
     server = ThreadedHTTPServer((HOST, PORT), Handler)
     url = f"http://{HOST}:{PORT}/"
     print("=" * 60)
-    print(f"  🐍 PythonHelper v2")
+    print(f"  🐍 PythonHelper v{__version__}")
     print(f"  Откройте: {url}")
+    print(f"  GitHub: {GITHUB_URL}")
     print(f"  Папка сохранения по умолчанию: {DEFAULT_SAVE_DIR}")
     print("  Ctrl+C — остановить")
     print("=" * 60)
