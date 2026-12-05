@@ -11,17 +11,16 @@ import subprocess
 import webbrowser
 import urllib.request
 import urllib.error
+import traceback
 from datetime import datetime
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 import socketserver
 
-
-__version__ = "1.1"
+__version__ = "1.2.1"
 GITHUB_REPO = "feftnik-studio/PythonHelper"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
-
-
+NOTIF_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/refs/heads/main/NOTIF"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -69,12 +68,15 @@ STATE = {
     "pending_install_prompt": None,
     "process": None,
     "lock": threading.Lock(),
-    "update_info": None,  # {"latest": "...", "url": "..."}
+    "update_info": None,
+    "notification": None,
 }
 
 DEFAULT_SAVE_DIR = os.path.join(os.path.expanduser("~"), "PythonHelper_Output")
+NOTIF_CACHE_FILE = os.path.join(tempfile.gettempdir(), "pythonhelper_last_notif.txt")
 
-
+def slog(msg):
+    print(f"[NOTIF] {msg}", flush=True)
 
 def log(text, tag=None):
     with STATE["lock"]:
@@ -140,7 +142,6 @@ def safe_dirname(s):
     return s or "my_script"
 
 def check_github_update():
-    """尝试从 GitHub 获取最新 Release，并与当前版本比较。"""
     api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
     try:
         req = urllib.request.Request(api_url, headers={"User-Agent": f"PythonHelper/{__version__}"})
@@ -152,13 +153,89 @@ def check_github_update():
             if tag.startswith("v"):
                 tag = tag[1:]
             if tag and tag != __version__:
-               
                 return {"latest": tag, "url": data.get("html_url", GITHUB_URL)}
     except Exception:
         pass
     return None
 
+def normalize_text(text):
+    if not text:
+        return ""
+    t = text.strip().lower()
+    t = re.sub(r"[.!?…\s]+$", "", t)
+    t = re.sub(r"\s+", " ", t)
+    return t
 
+def load_last_notif():
+    try:
+        with open(NOTIF_CACHE_FILE, "r", encoding="utf-8") as f:
+            content = f.read().strip()
+            parts = content.split("|||", 1)
+            if len(parts) == 2:
+                return parts[0], parts[1] == "1"
+            return content, False
+    except Exception:
+        return None, False
+
+def save_last_notif(text, acked):
+    try:
+        with open(NOTIF_CACHE_FILE, "w", encoding="utf-8") as f:
+            f.write(f"{text}|||{'1' if acked else '0'}")
+        slog(f"Кэш сохранён: {NOTIF_CACHE_FILE}")
+    except Exception as e:
+        slog(f"ОШИБКА сохранения кэша: {e}")
+
+def fetch_notification():
+    slog(f"Запрашиваю {NOTIF_URL}")
+    try:
+        req = urllib.request.Request(
+            NOTIF_URL,
+            headers={"User-Agent": f"PythonHelper/{__version__}", "Cache-Control": "no-cache"}
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            slog(f"HTTP {resp.status}")
+            if resp.status != 200:
+                return None
+            text = resp.read().decode("utf-8", "ignore").strip()
+            slog(f"Текст: {text[:120]!r}")
+            return text or None
+    except urllib.error.HTTPError as e:
+        slog(f"HTTPError {e.code}: {e.reason}")
+        return None
+    except urllib.error.URLError as e:
+        slog(f"URLError: {e.reason}")
+        return None
+    except Exception as e:
+        slog(f"Ошибка: {type(e).__name__}: {e}")
+        return None
+
+def notif_worker():
+    slog("Поток уведомлений запущен")
+    while True:
+        try:
+            text = fetch_notification()
+            if not text:
+                slog("Пустой ответ — жду 60 сек")
+                threading.Event().wait(60)
+                continue
+            cached_text, acked = load_last_notif()
+            norm_new = normalize_text(text)
+            norm_cached = normalize_text(cached_text) if cached_text else ""
+            slog(f"Нормализованный новый:    {norm_new!r}")
+            slog(f"Нормализованный кэш:      {norm_cached!r}")
+            slog(f"acked={acked}")
+
+            if norm_cached == norm_new and acked:
+                slog("Текст идентичен и уже подтверждён — не показываю")
+            else:
+                slog("!!! УСТАНАВЛИВАЮ УВЕДОМЛЕНИЕ ДЛЯ ПОКАЗА !!!")
+                with STATE["lock"]:
+                    STATE["notification"] = {"text": text, "id": id(text)}
+                log(f"🔔 Уведомление: {text}", "warn")
+        except Exception as e:
+            slog(f"Критическая ошибка: {e}")
+            traceback.print_exc()
+        threading.Event().wait(60)
 
 INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="ru">
@@ -168,166 +245,250 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <style>
 :root{
-  --bg:#1e1e2e; --bg-alt:#181825; --surface:#313244; --surface-hl:#45475a;
-  --overlay:#6c7086; --text:#cdd6f4; --subtext:#bac2de;
+  --bg:#0f0f1a; --bg-alt:#14141f; --surface:#1e1e2e; --surface-hl:#2a2a3e;
+  --surface-hi:#313244; --overlay:#6c7086; --text:#e5e5f0; --subtext:#a6adc8;
   --blue:#89b4fa; --green:#a6e3a1; --yellow:#f9e2af; --red:#f38ba8;
   --mauve:#cba6f7; --peach:#fab387; --teal:#94e2d5; --pink:#f5c2e7;
+  --glow-blue:rgba(137,180,250,.35);
+  --glow-green:rgba(166,227,161,.35);
+  --glow-red:rgba(243,139,168,.35);
 }
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{height:100%}
 body{
   background:var(--bg);color:var(--text);
-  font-family:'Segoe UI',system-ui,sans-serif;
+  font-family:'Segoe UI',system-ui,-apple-system,sans-serif;
   overflow:hidden;
+  -webkit-font-smoothing:antialiased;
 }
-.app{display:flex;height:100vh}
+body::before{
+  content:'';position:fixed;inset:0;pointer-events:none;
+  background:
+    radial-gradient(circle at 15% 0%, rgba(137,180,250,.08), transparent 40%),
+    radial-gradient(circle at 85% 100%, rgba(203,166,247,.08), transparent 40%);
+  z-index:0;
+}
+.app{display:flex;height:100vh;position:relative;z-index:1}
 
-/* ===== SIDEBAR ===== */
 .sidebar{
-  width:250px;flex-shrink:0;background:var(--bg-alt);
+  width:260px;flex-shrink:0;background:var(--bg-alt);
   display:flex;flex-direction:column;
-  border-right:1px solid #11111b;
+  border-right:1px solid rgba(255,255,255,.05);
+  box-shadow:4px 0 24px rgba(0,0,0,.3);
 }
 .brand{
-  padding:22px 20px;display:flex;align-items:center;gap:12px;
-  border-bottom:1px solid #11111b;
+  padding:24px 20px;display:flex;align-items:center;gap:14px;
+  border-bottom:1px solid rgba(255,255,255,.05);
 }
 .brand-logo{
-  width:44px;height:44px;border-radius:12px;flex-shrink:0;
-  background:linear-gradient(135deg,var(--green),var(--teal));
-  display:flex;align-items:center;justify-content:center;font-size:24px;
-  box-shadow:0 4px 16px rgba(166,227,161,.25);
+  width:48px;height:48px;border-radius:14px;flex-shrink:0;
+  background:linear-gradient(135deg,var(--green) 0%,var(--teal) 50%,var(--blue) 100%);
+  display:flex;align-items:center;justify-content:center;font-size:26px;
+  box-shadow:0 8px 24px rgba(166,227,161,.4), inset 0 1px 0 rgba(255,255,255,.2);
+  animation:pulse 3s ease-in-out infinite;
 }
-.brand-name{font-size:16px;font-weight:700;color:var(--text)}
-.brand-ver{font-size:11px;color:var(--overlay);margin-top:2px}
+@keyframes pulse{
+  0%,100%{box-shadow:0 8px 24px rgba(166,227,161,.4), inset 0 1px 0 rgba(255,255,255,.2)}
+  50%{box-shadow:0 8px 32px rgba(166,227,161,.7), inset 0 1px 0 rgba(255,255,255,.2)}
+}
+.brand-name{
+  font-size:17px;font-weight:800;color:var(--text);
+  background:linear-gradient(135deg,#fff,var(--subtext));
+  -webkit-background-clip:text;-webkit-text-fill-color:transparent;
+  background-clip:text;
+}
+.brand-ver{font-size:11px;color:var(--overlay);margin-top:3px;font-weight:600}
 
-.nav{padding:14px 10px;flex:1;overflow-y:auto}
+.nav{padding:16px 12px;flex:1;overflow-y:auto}
 .nav-item{
-  display:flex;align-items:center;gap:12px;padding:12px 14px;
-  border-radius:10px;cursor:pointer;color:var(--subtext);
-  font-size:14px;font-weight:500;transition:all .15s;
-  margin-bottom:4px;user-select:none;
+  display:flex;align-items:center;gap:12px;padding:13px 14px;
+  border-radius:12px;cursor:pointer;color:var(--subtext);
+  font-size:14px;font-weight:600;transition:all .2s cubic-bezier(.4,0,.2,1);
+  margin-bottom:6px;user-select:none;position:relative;overflow:hidden;
 }
-.nav-item:hover{background:var(--surface);color:var(--text)}
+.nav-item::before{
+  content:'';position:absolute;inset:0;
+  background:linear-gradient(90deg,transparent,rgba(255,255,255,.05),transparent);
+  transform:translateX(-100%);transition:transform .6s;
+}
+.nav-item:hover::before{transform:translateX(100%)}
+.nav-item:hover{background:var(--surface);color:var(--text);transform:translateX(2px)}
 .nav-item.active{
   background:linear-gradient(90deg,rgba(137,180,250,.18),rgba(203,166,247,.08));
-  color:var(--blue);border-left:3px solid var(--blue);padding-left:11px;
+  color:var(--blue);
+  box-shadow:inset 3px 0 0 var(--blue), 0 4px 16px rgba(137,180,250,.15);
 }
-.nav-icon{font-size:18px;width:24px;text-align:center}
+.nav-icon{font-size:20px;width:26px;text-align:center;flex-shrink:0}
 
 .sidebar-footer{
-  padding:14px 18px;font-size:11px;color:var(--overlay);
-  border-top:1px solid #11111b;line-height:1.6;
+  padding:16px 20px;font-size:11px;color:var(--overlay);
+  border-top:1px solid rgba(255,255,255,.05);line-height:1.7;
 }
 .update-link{
-  color:var(--yellow);text-decoration:none;display:block;margin-top:6px;
+  color:var(--yellow);text-decoration:none;display:block;margin-top:8px;
+  padding:8px 12px;border-radius:8px;background:rgba(249,226,175,.1);
+  font-weight:600;transition:all .2s;font-size:11px;
 }
-.update-link:hover{text-decoration:underline}
+.update-link:hover{background:rgba(249,226,175,.2);transform:translateY(-1px)}
 
-/* ===== MAIN ===== */
 .main{flex:1;display:flex;flex-direction:column;overflow:hidden}
 .topbar{
   display:flex;align-items:center;justify-content:space-between;
-  padding:16px 28px;background:var(--bg-alt);
-  border-bottom:1px solid #11111b;
+  padding:20px 32px;background:rgba(20,20,31,.7);backdrop-filter:blur(20px);
+  border-bottom:1px solid rgba(255,255,255,.05);
+  position:relative;z-index:10;
 }
-.page-title{font-size:18px;font-weight:700}
-.page-sub{font-size:12px;color:var(--overlay);margin-top:2px}
-.top-status{display:flex;align-items:center;gap:8px;font-size:13px}
+.page-title{font-size:20px;font-weight:800;letter-spacing:-.3px}
+.page-sub{font-size:12px;color:var(--overlay);margin-top:3px}
+.top-status{
+  display:flex;align-items:center;gap:10px;font-size:13px;
+  padding:8px 16px;border-radius:100px;background:var(--surface);
+  border:1px solid rgba(255,255,255,.06);
+}
 .dot{
   width:10px;height:10px;border-radius:50%;background:var(--green);
-  box-shadow:0 0 10px currentColor;color:var(--green);
+  box-shadow:0 0 12px currentColor;color:var(--green);
+  animation:blink 2s ease-in-out infinite;
 }
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.5}}
 .dot.yellow{background:var(--yellow);color:var(--yellow)}
 .dot.red{background:var(--red);color:var(--red)}
 .dot.blue{background:var(--blue);color:var(--blue)}
 
-.content{flex:1;overflow-y:auto;padding:24px 28px}
+.content{flex:1;overflow-y:auto;padding:28px 32px;position:relative}
 .content::-webkit-scrollbar,.term-body::-webkit-scrollbar,
-.code-area::-webkit-scrollbar,.nav::-webkit-scrollbar{width:10px}
+.code-area::-webkit-scrollbar,.nav::-webkit-scrollbar,
+.script-list::-webkit-scrollbar{width:12px}
 .content::-webkit-scrollbar-thumb,.term-body::-webkit-scrollbar-thumb,
-.code-area::-webkit-scrollbar-thumb,.nav::-webkit-scrollbar-thumb{
-  background:var(--surface-hl);border-radius:5px;
+.code-area::-webkit-scrollbar-thumb,.nav::-webkit-scrollbar-thumb,
+.script-list::-webkit-scrollbar-thumb{
+  background:var(--surface-hl);border-radius:6px;
+  border:3px solid transparent;background-clip:padding-box;
+}
+.content::-webkit-scrollbar-thumb:hover,.term-body::-webkit-scrollbar-thumb:hover{
+  background:var(--surface-hi);background-clip:padding-box;border:3px solid transparent;
 }
 .content::-webkit-scrollbar-track,.term-body::-webkit-scrollbar-track,
-.code-area::-webkit-scrollbar-track,.nav::-webkit-scrollbar-track{background:transparent}
+.code-area::-webkit-scrollbar-track,.nav::-webkit-scrollbar-track,
+.script-list::-webkit-scrollbar-track{background:transparent}
 
-/* ===== BUTTONS ===== */
 .btn{
   display:inline-flex;align-items:center;gap:8px;
-  padding:11px 18px;border-radius:10px;border:none;
-  font-family:inherit;font-size:13px;font-weight:600;
-  cursor:pointer;transition:all .18s;color:#11111b;
+  padding:12px 20px;border-radius:12px;border:none;
+  font-family:inherit;font-size:13px;font-weight:700;
+  cursor:pointer;transition:all .2s cubic-bezier(.4,0,.2,1);
+  color:#0f0f1a;position:relative;overflow:hidden;
+  box-shadow:0 2px 8px rgba(0,0,0,.15), inset 0 1px 0 rgba(255,255,255,.15);
 }
-.btn:hover{transform:translateY(-2px);box-shadow:0 6px 18px rgba(0,0,0,.35)}
-.btn:active{transform:translateY(0)}
-.btn:disabled{opacity:.45;cursor:not-allowed;transform:none;box-shadow:none}
-.btn.blue{background:var(--blue)} .btn.green{background:var(--green)}
-.btn.mauve{background:var(--mauve)} .btn.yellow{background:var(--yellow)}
-.btn.peach{background:var(--peach)} .btn.red{background:var(--red)}
-.btn.teal{background:var(--teal)} .btn.pink{background:var(--pink)}
-.btn.ghost{background:var(--surface);color:var(--text)}
-.btn.ghost:hover{background:var(--surface-hl)}
+.btn::before{
+  content:'';position:absolute;inset:0;background:rgba(255,255,255,.2);
+  transform:translateY(100%);transition:transform .3s;
+}
+.btn:hover:not(:disabled)::before{transform:translateY(0)}
+.btn:hover:not(:disabled){
+  transform:translateY(-2px);
+  box-shadow:0 6px 20px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.2);
+}
+.btn:active:not(:disabled){transform:translateY(0);transition:transform .05s}
+.btn:disabled{
+  opacity:.35;cursor:not-allowed;
+  box-shadow:none;transform:none;
+}
+.btn.blue{background:linear-gradient(135deg,#89b4fa,#74a8f0)}
+.btn.green{background:linear-gradient(135deg,#a6e3a1,#8bd886)}
+.btn.mauve{background:linear-gradient(135deg,#cba6f7,#b88ef3)}
+.btn.yellow{background:linear-gradient(135deg,#f9e2af,#f5d490)}
+.btn.peach{background:linear-gradient(135deg,#fab387,#f59e6b)}
+.btn.red{background:linear-gradient(135deg,#f38ba8,#ef7595)}
+.btn.teal{background:linear-gradient(135deg,#94e2d5,#7ddbca)}
+.btn.pink{background:linear-gradient(135deg,#f5c2e7,#efade0)}
+.btn.ghost{
+  background:var(--surface);color:var(--text);
+  border:1px solid rgba(255,255,255,.08);
+}
+.btn.ghost:hover{background:var(--surface-hl);border-color:rgba(255,255,255,.15)}
 
-/* ===== CARDS ===== */
 .card{
-  background:var(--surface);border-radius:14px;padding:18px 20px;
-  margin-bottom:16px;
+  background:linear-gradient(135deg,var(--surface) 0%,var(--surface-hl) 100%);
+  border-radius:16px;padding:20px 24px;margin-bottom:18px;
+  border:1px solid rgba(255,255,255,.06);
+  box-shadow:0 4px 24px rgba(0,0,0,.2);
 }
 .card-title{
-  font-size:11px;font-weight:700;letter-spacing:1.5px;
-  color:var(--overlay);margin-bottom:12px;text-transform:uppercase;
+  font-size:11px;font-weight:800;letter-spacing:1.5px;
+  color:var(--overlay);margin-bottom:14px;text-transform:uppercase;
 }
 
-/* ===== RUN TAB ===== */
-.toolbar{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:18px}
+.toolbar{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:20px}
+
 .file-card{
-  display:flex;align-items:center;gap:14px;
-  background:var(--surface);border-radius:14px;padding:16px 20px;
-  border-left:4px solid var(--overlay);transition:border-color .3s;
-  margin-bottom:16px;
+  display:flex;align-items:center;gap:16px;
+  background:linear-gradient(135deg,var(--surface) 0%,var(--surface-hl) 100%);
+  border-radius:16px;padding:18px 22px;
+  border:1px solid rgba(255,255,255,.06);
+  border-left:4px solid var(--overlay);
+  transition:all .3s cubic-bezier(.4,0,.2,1);
+  margin-bottom:18px;
+  box-shadow:0 4px 24px rgba(0,0,0,.2);
 }
-.file-card.loaded{border-left-color:var(--blue)}
+.file-card.loaded{
+  border-left-color:var(--blue);
+  box-shadow:0 4px 24px rgba(137,180,250,.15), 0 4px 24px rgba(0,0,0,.2);
+}
 .file-icon{
-  width:46px;height:46px;border-radius:12px;background:var(--bg-alt);
-  display:flex;align-items:center;justify-content:center;font-size:22px;
-  flex-shrink:0;
+  width:52px;height:52px;border-radius:14px;
+  background:linear-gradient(135deg,var(--bg-alt),var(--surface-hl));
+  display:flex;align-items:center;justify-content:center;font-size:26px;
+  flex-shrink:0;border:1px solid rgba(255,255,255,.06);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.05);
 }
 .file-info{flex:1;min-width:0}
-.file-name{font-size:14px;font-weight:600}
+.file-name{font-size:15px;font-weight:700}
 .file-path{
-  font-family:'Consolas',monospace;font-size:11px;color:var(--overlay);
-  margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font-family:'Consolas',monospace;font-size:11.5px;color:var(--overlay);
+  margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
 .badge{
-  padding:5px 11px;border-radius:20px;font-size:11px;font-weight:600;
+  padding:6px 12px;border-radius:100px;font-size:11px;font-weight:700;
   background:var(--bg-alt);color:var(--overlay);white-space:nowrap;
+  border:1px solid rgba(255,255,255,.05);
 }
-.badge.ok{color:var(--green);background:rgba(166,227,161,.12)}
-.badge.warn{color:var(--yellow);background:rgba(249,226,175,.12)}
+.badge.ok{color:var(--green);background:rgba(166,227,161,.12);border-color:rgba(166,227,161,.25)}
+.badge.warn{color:var(--yellow);background:rgba(249,226,175,.12);border-color:rgba(249,226,175,.25)}
 
 .dropzone{
-  border:2px dashed var(--surface-hl);border-radius:14px;
-  padding:32px;text-align:center;color:var(--overlay);
-  transition:all .2s;cursor:pointer;margin-bottom:16px;
+  border:2px dashed var(--surface-hl);border-radius:18px;
+  padding:40px;text-align:center;color:var(--overlay);
+  transition:all .3s cubic-bezier(.4,0,.2,1);cursor:pointer;margin-bottom:20px;
+  background:rgba(255,255,255,.01);
 }
+.dropzone:hover{border-color:var(--surface-hi);background:rgba(255,255,255,.02)}
 .dropzone.dragover{
-  border-color:var(--blue);background:rgba(137,180,250,.05);color:var(--blue);
+  border-color:var(--blue);background:rgba(137,180,250,.08);
+  color:var(--blue);
+  box-shadow:0 0 0 4px rgba(137,180,250,.1), 0 8px 32px rgba(137,180,250,.2);
+  transform:scale(1.01);
 }
-.dropzone .big{font-size:38px;margin-bottom:10px}
+.dropzone .big{font-size:42px;margin-bottom:12px;display:block}
 
 .terminal{
-  background:var(--bg-alt);border-radius:14px;overflow:hidden;
-  box-shadow:0 8px 28px rgba(0,0,0,.35);
+  background:var(--bg-alt);border-radius:16px;overflow:hidden;
+  box-shadow:0 12px 40px rgba(0,0,0,.4);
+  border:1px solid rgba(255,255,255,.05);
 }
 .term-header{
   display:flex;align-items:center;justify-content:space-between;
-  padding:12px 18px;background:var(--surface);
-  border-bottom:1px solid #11111b;
+  padding:14px 20px;background:var(--surface);
+  border-bottom:1px solid rgba(255,255,255,.05);
 }
 .term-title{
-  font-size:11px;font-weight:700;letter-spacing:1.5px;color:var(--subtext);
+  font-size:11px;font-weight:800;letter-spacing:1.8px;color:var(--subtext);
 }
+.term-dots{display:flex;gap:6px}
+.term-dots span{width:11px;height:11px;border-radius:50%}
+.term-dots span:nth-child(1){background:#ff5f56}
+.term-dots span:nth-child(2){background:#ffbd2e}
+.term-dots span:nth-child(3){background:#27c93f}
 .progress{height:3px;background:var(--bg);overflow:hidden}
 .progress-bar{height:100%;width:0;background:var(--blue);transition:width .3s}
 .progress-bar.active{
@@ -340,153 +501,208 @@ body{
   100%{background-position:-200% 0}
 }
 .term-body{
-  padding:14px 18px;height:340px;overflow-y:auto;
-  font-family:'Consolas','Monaco',monospace;font-size:12.5px;
-  line-height:1.55;white-space:pre-wrap;word-break:break-word;
+  padding:16px 20px;height:360px;overflow-y:auto;
+  font-family:'JetBrains Mono','Consolas','Monaco',monospace;font-size:12.5px;
+  line-height:1.6;white-space:pre-wrap;word-break:break-word;
 }
-.line{color:var(--text)}
-.line.info{color:var(--blue)} .line.success{color:var(--green)}
-.line.warn{color:var(--yellow)} .line.error{color:var(--red)}
+.line{color:var(--text);padding:1px 0}
+.line.info{color:var(--blue)}
+.line.success{color:var(--green)}
+.line.warn{color:var(--yellow)}
+.line.error{color:var(--red)}
 .line.muted{color:var(--overlay)}
 
-/* ===== CREATOR TAB ===== */
 .creator-grid{
-  display:grid;grid-template-columns:1fr 340px;gap:18px;
+  display:grid;grid-template-columns:1fr 360px;gap:20px;
 }
-@media (max-width:1000px){
+@media (max-width:1050px){
   .creator-grid{grid-template-columns:1fr}
 }
-.field{margin-bottom:16px}
+.field{margin-bottom:18px}
 .field label{
-  display:block;font-size:11px;font-weight:700;letter-spacing:1.2px;
-  color:var(--overlay);margin-bottom:8px;text-transform:uppercase;
+  display:block;font-size:11px;font-weight:800;letter-spacing:1.2px;
+  color:var(--overlay);margin-bottom:10px;text-transform:uppercase;
 }
 .input{
-  width:100%;padding:11px 14px;border-radius:10px;border:1px solid #11111b;
+  width:100%;padding:12px 16px;border-radius:12px;
+  border:1px solid rgba(255,255,255,.06);
   background:var(--bg-alt);color:var(--text);font-family:inherit;
-  font-size:14px;outline:none;transition:border-color .15s;
+  font-size:14px;outline:none;transition:all .2s;
 }
-.input:focus{border-color:var(--blue)}
+.input:focus{
+  border-color:var(--blue);
+  box-shadow:0 0 0 3px rgba(137,180,250,.15);
+  background:var(--surface);
+}
 .input::placeholder{color:var(--overlay)}
 
 .code-wrap{
-  position:relative;background:var(--bg-alt);border-radius:12px;
-  border:1px solid #11111b;overflow:hidden;display:flex;
+  position:relative;background:var(--bg-alt);border-radius:14px;
+  border:1px solid rgba(255,255,255,.06);overflow:hidden;display:flex;
+  transition:all .2s;
+}
+.code-wrap:focus-within{
+  border-color:var(--blue);
+  box-shadow:0 0 0 3px rgba(137,180,250,.15);
 }
 .line-numbers{
-  padding:14px 10px 14px 14px;background:var(--bg);
-  color:var(--overlay);font-family:'Consolas',monospace;font-size:13px;
-  line-height:1.55;text-align:right;user-select:none;
-  border-right:1px solid #11111b;min-width:46px;
+  padding:16px 12px 16px 16px;background:rgba(0,0,0,.2);
+  color:var(--overlay);font-family:'JetBrains Mono','Consolas',monospace;
+  font-size:13px;line-height:1.6;text-align:right;user-select:none;
+  border-right:1px solid rgba(255,255,255,.05);min-width:50px;
 }
 .code-area{
-  flex:1;padding:14px;background:transparent;border:none;outline:none;
-  color:var(--text);font-family:'Consolas','Monaco',monospace;
-  font-size:13px;line-height:1.55;resize:none;
-  min-height:380px;max-height:520px;overflow-y:auto;
+  flex:1;padding:16px;background:transparent;border:none;outline:none;
+  color:var(--text);font-family:'JetBrains Mono','Consolas','Monaco',monospace;
+  font-size:13px;line-height:1.6;resize:none;
+  min-height:400px;max-height:540px;overflow-y:auto;
   white-space:pre;tab-size:4;
 }
-.code-area::selection{background:rgba(137,180,250,.3)}
+.code-area::selection{background:rgba(137,180,250,.35)}
 
 textarea.deps{
-  width:100%;padding:12px 14px;border-radius:10px;border:1px solid #11111b;
+  width:100%;padding:14px 16px;border-radius:12px;
+  border:1px solid rgba(255,255,255,.06);
   background:var(--bg-alt);color:var(--text);
-  font-family:'Consolas',monospace;font-size:13px;
-  outline:none;resize:vertical;min-height:110px;line-height:1.6;
-  transition:border-color .15s;
+  font-family:'JetBrains Mono','Consolas',monospace;font-size:13px;
+  outline:none;resize:vertical;min-height:120px;line-height:1.7;
+  transition:all .2s;
 }
-textarea.deps:focus{border-color:var(--mauve)}
+textarea.deps:focus{
+  border-color:var(--mauve);
+  box-shadow:0 0 0 3px rgba(203,166,247,.15);
+  background:var(--surface);
+}
 textarea.deps::placeholder{color:var(--overlay)}
 
 .dir-row{display:flex;gap:8px}
 .dir-row .input{flex:1}
 
 .hint{
-  font-size:11.5px;color:var(--overlay);margin-top:6px;line-height:1.5;
+  font-size:11.5px;color:var(--overlay);margin-top:8px;line-height:1.6;
 }
 .hint code{
-  background:var(--bg-alt);padding:1px 6px;border-radius:4px;
+  background:var(--bg-alt);padding:2px 8px;border-radius:6px;
   font-family:'Consolas',monospace;color:var(--teal);
+  border:1px solid rgba(148,226,213,.15);
 }
 .zip-result{
   background:rgba(166,227,161,.08);border:1px solid rgba(166,227,161,.3);
-  border-radius:10px;padding:14px;margin-top:14px;
+  border-radius:12px;padding:16px;margin-top:16px;
   font-size:13px;color:var(--green);display:none;
+  animation:slideUp .4s cubic-bezier(.4,0,.2,1);
 }
+@keyframes slideUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
 .zip-result.show{display:block}
 .zip-result .path{
   font-family:'Consolas',monospace;color:var(--teal);word-break:break-all;
-  margin-top:6px;font-size:12px;
+  margin-top:8px;font-size:12px;
+  background:rgba(0,0,0,.2);padding:8px 10px;border-radius:8px;
 }
 
 .side-card{
-  background:var(--surface);border-radius:14px;padding:18px 20px;
-  margin-bottom:16px;
+  background:linear-gradient(135deg,var(--surface) 0%,var(--surface-hl) 100%);
+  border-radius:16px;padding:20px 22px;margin-bottom:16px;
+  border:1px solid rgba(255,255,255,.06);
+  box-shadow:0 4px 24px rgba(0,0,0,.15);
 }
 .side-card h3{
-  font-size:13px;font-weight:700;margin-bottom:12px;color:var(--text);
+  font-size:13px;font-weight:800;margin-bottom:14px;color:var(--text);
   display:flex;align-items:center;gap:8px;
 }
 .file-preview{
-  background:var(--bg-alt);border-radius:8px;padding:10px 12px;
+  background:var(--bg-alt);border-radius:10px;padding:14px;
   font-family:'Consolas',monospace;font-size:12px;color:var(--subtext);
-  line-height:1.7;
+  line-height:1.8;border:1px solid rgba(255,255,255,.05);
 }
-.file-preview .fname{color:var(--blue)}
+.file-preview .fname{color:var(--blue);font-weight:700}
 .file-preview .arrow{color:var(--overlay);margin:0 6px}
 
-/* ===== MODALS ===== */
 .modal-backdrop{
-  position:fixed;inset:0;background:rgba(0,0,0,.7);
+  position:fixed;inset:0;background:rgba(0,0,0,.75);
   display:none;align-items:center;justify-content:center;z-index:1000;
-  backdrop-filter:blur(4px);
+  backdrop-filter:blur(8px);
 }
-.modal-backdrop.show{display:flex}
+.modal-backdrop.show{display:flex;animation:fadeIn .2s}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
 .modal{
-  background:var(--bg);border-radius:16px;padding:26px;
-  max-width:480px;width:90%;box-shadow:0 20px 60px rgba(0,0,0,.6);
-  border:1px solid var(--surface-hl);
+  background:linear-gradient(135deg,var(--surface) 0%,var(--surface-hl) 100%);
+  border-radius:20px;padding:32px;
+  max-width:520px;width:90%;
+  box-shadow:0 24px 80px rgba(0,0,0,.7), 0 0 0 1px rgba(255,255,255,.08);
+  border:1px solid rgba(255,255,255,.08);
+  animation:slideIn .3s cubic-bezier(.34,1.56,.64,1);
 }
-.modal h2{font-size:18px;margin-bottom:10px}
-.modal p{color:var(--subtext);margin-bottom:18px;line-height:1.5;font-size:13.5px}
+@keyframes slideIn{
+  from{opacity:0;transform:scale(.92) translateY(20px)}
+  to{opacity:1;transform:scale(1) translateY(0)}
+}
+.modal h2{
+  font-size:20px;margin-bottom:14px;font-weight:800;
+  display:flex;align-items:center;gap:10px;
+}
+.modal p{
+  color:var(--subtext);margin-bottom:22px;line-height:1.65;font-size:14px;
+}
 .modal .pkgs{
-  background:var(--bg-alt);border-radius:10px;padding:12px;
-  font-family:'Consolas',monospace;font-size:12.5px;color:var(--blue);
-  margin-bottom:18px;max-height:180px;overflow-y:auto;
+  background:var(--bg-alt);border-radius:12px;padding:14px;
+  font-family:'Consolas',monospace;font-size:13px;color:var(--blue);
+  margin-bottom:22px;max-height:200px;overflow-y:auto;
+  border:1px solid rgba(255,255,255,.05);
 }
-.modal .pkgs div{padding:3px 0}
-.modal-actions{display:flex;gap:10px;justify-content:flex-end}
+.modal .pkgs div{padding:4px 0}
+.modal-actions{display:flex;gap:12px;justify-content:flex-end}
+
 .script-list{
-  background:var(--bg-alt);border-radius:10px;padding:6px;
-  max-height:260px;overflow-y:auto;margin-bottom:18px;
+  background:var(--bg-alt);border-radius:12px;padding:8px;
+  max-height:280px;overflow-y:auto;margin-bottom:22px;
+  border:1px solid rgba(255,255,255,.05);
 }
 .script-item{
-  padding:10px 14px;border-radius:8px;cursor:pointer;
-  font-family:'Consolas',monospace;font-size:12.5px;
-  transition:background .15s;
+  padding:12px 16px;border-radius:10px;cursor:pointer;
+  font-family:'Consolas',monospace;font-size:13px;
+  transition:all .15s;color:var(--subtext);
 }
-.script-item:hover{background:var(--surface)}
-.script-item.selected{background:var(--blue);color:var(--bg-alt);font-weight:600}
+.script-item:hover{background:var(--surface);color:var(--text)}
+.script-item.selected{
+  background:linear-gradient(135deg,var(--blue),#74a8f0);
+  color:#0f0f1a;font-weight:700;
+  box-shadow:0 4px 16px rgba(137,180,250,.3);
+}
 
 .toast{
-  position:fixed;bottom:24px;right:24px;background:var(--surface);
-  padding:13px 20px;border-radius:12px;
-  box-shadow:0 8px 32px rgba(0,0,0,.5);font-size:13.5px;
-  transform:translateY(100px);opacity:0;transition:all .3s;z-index:2000;
+  position:fixed;bottom:28px;right:28px;
+  background:linear-gradient(135deg,var(--surface) 0%,var(--surface-hl) 100%);
+  padding:16px 24px;border-radius:14px;
+  box-shadow:0 12px 40px rgba(0,0,0,.6), 0 0 0 1px rgba(255,255,255,.08);
+  font-size:13.5px;font-weight:600;
+  transform:translateY(120px);opacity:0;
+  transition:all .4s cubic-bezier(.34,1.56,.64,1);
+  z-index:2000;max-width:380px;
 }
 .toast.show{transform:translateY(0);opacity:1}
-.toast.success{border-left:4px solid var(--green)}
-.toast.error{border-left:4px solid var(--red)}
-.toast.warn{border-left:4px solid var(--yellow)}
+.toast.success{border-left:4px solid var(--green);box-shadow:0 12px 40px rgba(166,227,161,.2), 0 12px 40px rgba(0,0,0,.6)}
+.toast.error{border-left:4px solid var(--red);box-shadow:0 12px 40px rgba(243,139,168,.2), 0 12px 40px rgba(0,0,0,.6)}
+.toast.warn{border-left:4px solid var(--yellow);box-shadow:0 12px 40px rgba(249,226,175,.2), 0 12px 40px rgba(0,0,0,.6)}
 
 .tab{display:none}
-.tab.active{display:block;animation:fadeIn .25s ease}
-@keyframes fadeIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.tab.active{display:block;animation:tabIn .3s cubic-bezier(.4,0,.2,1)}
+@keyframes tabIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+
+.notif-modal{
+  border:1px solid rgba(249,226,175,.3);
+  box-shadow:0 24px 80px rgba(0,0,0,.7), 0 0 0 1px rgba(249,226,175,.2), 0 0 80px rgba(249,226,175,.15);
+}
+.notif-modal h2{color:var(--yellow)}
+.update-modal{
+  border:1px solid rgba(166,227,161,.3);
+  box-shadow:0 24px 80px rgba(0,0,0,.7), 0 0 0 1px rgba(166,227,161,.2), 0 0 80px rgba(166,227,161,.15);
+}
+.update-modal h2{color:var(--green)}
 </style>
 </head>
 <body>
 <div class="app">
-  <!-- SIDEBAR -->
   <aside class="sidebar">
     <div class="brand">
       <div class="brand-logo">🐍</div>
@@ -512,7 +728,6 @@ textarea.deps::placeholder{color:var(--overlay)}
     </div>
   </aside>
 
-  <!-- MAIN -->
   <main class="main">
     <div class="topbar">
       <div>
@@ -520,13 +735,12 @@ textarea.deps::placeholder{color:var(--overlay)}
         <div class="page-sub" id="pageSub">Загружайте .py или .zip и запускайте с автопроверкой зависимостей</div>
       </div>
       <div class="top-status">
-        <span id="statusText" style="color:var(--subtext)">Готов</span>
+        <span id="statusText">Готов</span>
         <span class="dot" id="statusDot"></span>
       </div>
     </div>
 
     <div class="content">
-      <!-- ============ TAB: RUN ============ -->
       <div class="tab active" id="tab-run">
         <div class="toolbar">
           <button class="btn blue" onclick="pickFile('py')">📄 Файл .py</button>
@@ -549,19 +763,19 @@ textarea.deps::placeholder{color:var(--overlay)}
         <div class="dropzone" id="dropzone">
           <div class="big">📥</div>
           <div>Перетащите <b>.py</b> или <b>.zip</b> сюда</div>
-          <div style="font-size:12px;margin-top:6px">или используйте кнопки выше</div>
+          <div style="font-size:12px;margin-top:8px;opacity:.7">или используйте кнопки выше</div>
         </div>
 
         <div class="terminal">
           <div class="term-header">
             <div class="term-title">ТЕРМИНАЛ</div>
+            <div class="term-dots"><span></span><span></span><span></span></div>
           </div>
           <div class="progress"><div class="progress-bar" id="progressBar"></div></div>
           <div class="term-body" id="termBody"></div>
         </div>
       </div>
 
-      <!-- ============ TAB: CREATOR ============ -->
       <div class="tab" id="tab-creator">
         <div class="creator-grid">
           <div>
@@ -572,7 +786,7 @@ textarea.deps::placeholder{color:var(--overlay)}
 
             <div class="field">
               <label>Код скрипта</label>
-              <div style="margin-bottom:8px;display:flex;gap:8px">
+              <div style="margin-bottom:10px;display:flex;gap:8px">
                 <button class="btn ghost" onclick="importToEditor()">📂 Добавить файл в редактор</button>
               </div>
               <div class="code-wrap">
@@ -608,7 +822,7 @@ lxml"></textarea>
                 <input class="input" id="cr_dir" placeholder="Путь к папке">
                 <button class="btn ghost" onclick="pickDir()" title="Выбрать папку">📂</button>
               </div>
-              <div class="hint">Если папки нет — будет создана. Оставьте пустым для папки по умолчанию <code id="defaultDir"></code></div>
+              <div class="hint">Если папки нет — будет создана. Пусто → <code id="defaultDir"></code></div>
             </div>
 
             <div class="side-card">
@@ -616,12 +830,12 @@ lxml"></textarea>
               <div class="file-preview">
                 <div><span class="fname" id="prev_name">my_script.py</span></div>
                 <div><span class="fname">requirements.txt</span></div>
-                <div style="color:var(--overlay);margin-top:6px">→ упакуется в</div>
+                <div style="color:var(--overlay);margin-top:8px">→ упакуется в</div>
                 <div><span class="fname" id="prev_zip">my_script.zip</span></div>
               </div>
             </div>
 
-            <button class="btn teal" style="width:100%;justify-content:center;padding:14px"
+            <button class="btn teal" style="width:100%;justify-content:center;padding:16px"
                     onclick="buildZip()">📦 Собрать ZIP</button>
 
             <div class="zip-result" id="zipResult">
@@ -635,7 +849,6 @@ lxml"></textarea>
   </main>
 </div>
 
-<!-- Modals -->
 <div class="modal-backdrop" id="depsModal">
   <div class="modal">
     <h2>⚠ Отсутствуют библиотеки</h2>
@@ -671,6 +884,27 @@ lxml"></textarea>
   </div>
 </div>
 
+<div class="modal-backdrop" id="notifModal">
+  <div class="modal notif-modal">
+    <h2>🔔 Уведомление</h2>
+    <p id="notifText" style="white-space:pre-wrap"></p>
+    <div class="modal-actions">
+      <button class="btn yellow" id="notifOk">ОК</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="updateModal">
+  <div class="modal update-modal">
+    <h2>⬆ Доступно обновление</h2>
+    <p id="updateText"></p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="updateLater">Позже</button>
+      <button class="btn green" id="updateGo">Скачать</button>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 <input type="file" id="fileInput" style="display:none">
 <input type="file" id="importFileInput" style="display:none" accept=".py,.txt">
@@ -683,6 +917,8 @@ const state = {
   pendingScriptFiles: null,
   selectedScript: null,
   _installPromptShown: false,
+  _notifShownId: null,
+  _updateShown: false,
 };
 
 async function api(path, opts={}) {
@@ -694,7 +930,8 @@ function toast(msg, type='success'){
   const t = document.getElementById('toast');
   t.textContent = msg;
   t.className = 'toast show ' + type;
-  setTimeout(()=>t.className='toast ' + type, 3000);
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(()=>t.className='toast ' + type, 3500);
 }
 
 function setStatus(text, color='green', busy=false){
@@ -704,7 +941,6 @@ function setStatus(text, color='green', busy=false){
   if(busy) pb.classList.add('active'); else pb.classList.remove('active');
 }
 
-/* ===== Nav tabs ===== */
 document.querySelectorAll('.nav-item').forEach(item => {
   item.onclick = () => {
     document.querySelectorAll('.nav-item').forEach(x => x.classList.remove('active'));
@@ -721,7 +957,6 @@ document.querySelectorAll('.nav-item').forEach(item => {
   };
 });
 
-/* ===== Console ===== */
 function addLine(text, tag=null){
   const body = document.getElementById('termBody');
   const div = document.createElement('div');
@@ -737,7 +972,6 @@ function clearConsole(){
   api('/api/clear-log', {method:'POST'});
 }
 
-/* ===== File picking ===== */
 function pickFile(kind){
   const input = document.getElementById('fileInput');
   input.accept = kind === 'py' ? '.py' : '.zip';
@@ -777,7 +1011,6 @@ async function uploadFile(file, kind){
   }
 }
 
-/* Drag & drop */
 const dz = document.getElementById('dropzone');
 ['dragenter','dragover'].forEach(ev => dz.addEventListener(ev, e => {
   e.preventDefault(); dz.classList.add('dragover');
@@ -806,7 +1039,6 @@ function setDepsBadge(text, kind){
   b.textContent = text; b.className = 'badge ' + (kind || '');
 }
 
-/* ===== Deps ===== */
 async function autoCheckDeps(){
   const res = await api('/api/check-deps', {method:'POST'});
   handleDepsResult(res);
@@ -830,7 +1062,6 @@ function handleDepsResult(res){
   }
 }
 
-/* ===== Modals ===== */
 function showDepsModal(pkgs){
   state.pendingInstall = pkgs;
   const box = document.getElementById('depsPkgs');
@@ -901,7 +1132,6 @@ async function confirmScript(){
   }
 }
 
-/* ===== Run / Stop ===== */
 async function runScript(){
   if(!state.scriptSelected){ toast('Сначала выберите файл', 'warn'); return; }
   clearConsole();
@@ -950,7 +1180,34 @@ function confirmDialog(title, text){
   });
 }
 
-/* ===== Polling ===== */
+function showNotifModal(text){
+  document.getElementById('notifText').textContent = text;
+  document.getElementById('notifModal').classList.add('show');
+}
+
+document.getElementById('notifOk').onclick = async () => {
+  const notifId = state._notifShownId;
+  closeModal('notifModal');
+  await api('/api/ack-notif', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({id: notifId})
+  });
+  state._notifShownId = null;
+};
+
+document.getElementById('updateLater').onclick = () => {
+  closeModal('updateModal');
+  state._updateShown = true;
+};
+
+document.getElementById('updateGo').onclick = () => {
+  const url = document.getElementById('updateGo').dataset.url || '';
+  if(url) window.open(url, '_blank');
+  closeModal('updateModal');
+  state._updateShown = true;
+};
+
 async function poll(){
   try{
     const res = await api('/api/poll');
@@ -961,10 +1218,24 @@ async function poll(){
     }
     if(res.status) setStatus(res.status, res.status_color || 'green', res.busy || false);
 
-    // 控制按钮状态
     const running = res.busy && res.status && res.status.includes('Выполняется');
     document.getElementById('runBtn').disabled = running || !state.scriptSelected;
     document.getElementById('stopBtn').disabled = !running;
+
+    if(res.notification && res.notification.id !== state._notifShownId){
+      state._notifShownId = res.notification.id;
+      showNotifModal(res.notification.text);
+    }
+
+    if(res.update_info && !state._updateShown){
+      state._updateShown = true;
+      const info = res.update_info;
+      document.getElementById('updateText').textContent =
+        `Доступна новая версия PythonHelper: v${info.latest}. Текущая: v${res.version}. Скачать с GitHub?`;
+      const go = document.getElementById('updateGo');
+      go.dataset.url = info.url || 'https://github.com/feftnik-studio/PythonHelper';
+      document.getElementById('updateModal').classList.add('show');
+    }
 
     if(res.pending_install_prompt && !state._installPromptShown){
       state._installPromptShown = true;
@@ -993,7 +1264,6 @@ async function poll(){
 }
 setInterval(poll, 800);
 
-/* ===== Creator ===== */
 const codeArea = document.getElementById('cr_code');
 const lineNumbers = document.getElementById('lineNumbers');
 
@@ -1017,7 +1287,6 @@ codeArea.addEventListener('keydown', e => {
   }
 });
 
-/* Tab в textarea зависимостей */
 document.getElementById('cr_deps').addEventListener('keydown', e => {
   if(e.key === 'Tab'){
     e.preventDefault();
@@ -1028,7 +1297,6 @@ document.getElementById('cr_deps').addEventListener('keydown', e => {
   }
 });
 
-/* Preview */
 function refreshPreview(){
   const name = (document.getElementById('cr_name').value || 'my_script')
                 .replace(/\.py$/i, '').trim() || 'my_script';
@@ -1039,7 +1307,6 @@ function refreshPreview(){
   document.getElementById(id).addEventListener('input', refreshPreview);
 });
 
-/* Pick dir */
 async function pickDir(){
   toast('Открываю диалог выбора папки на сервере...', 'warn');
   const res = await api('/api/pick-dir', {method:'POST'});
@@ -1051,7 +1318,6 @@ async function pickDir(){
   }
 }
 
-/* Build ZIP */
 async function buildZip(){
   const name = (document.getElementById('cr_name').value || '').trim();
   const code = codeArea.value;
@@ -1086,7 +1352,6 @@ async function buildZip(){
   }
 }
 
-/* ===== Import file into editor ===== */
 function importToEditor(){
   const input = document.getElementById('importFileInput');
   input.value = '';
@@ -1103,7 +1368,6 @@ function importToEditor(){
   input.click();
 }
 
-/* Init */
 (async function init(){
   updateLineNumbers();
   refreshPreview();
@@ -1124,8 +1388,6 @@ function importToEditor(){
 </script>
 </body>
 </html>""".replace("__VERSION__", __version__)
-
-
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -1175,7 +1437,6 @@ class Handler(BaseHTTPRequestHandler):
             }
         return result
 
-
     def do_GET(self):
         p = urlparse(self.path).path
         if p in ("/", "/index.html"):
@@ -1200,11 +1461,13 @@ class Handler(BaseHTTPRequestHandler):
                     "status_color": STATE["status_color"],
                     "busy": STATE["busy"],
                     "pending_install_prompt": STATE["pending_install_prompt"],
+                    "notification": STATE["notification"],
+                    "update_info": STATE["update_info"],
+                    "version": __version__,
                 })
         else:
             self._json({"error": "not found"}, 404)
 
-    
     def do_POST(self):
         p = urlparse(self.path).path
         try:
@@ -1219,6 +1482,14 @@ class Handler(BaseHTTPRequestHandler):
             elif p == "/api/clear-prompt":
                 with STATE["lock"]: STATE["pending_install_prompt"] = None
                 self._json({"ok": True})
+            elif p == "/api/ack-notif":
+                with STATE["lock"]:
+                    notif = STATE["notification"]
+                    if notif:
+                        save_last_notif(notif["text"], acked=True)
+                        slog(f"Пользователь подтвердил: {notif['text'][:60]!r}")
+                    STATE["notification"] = None
+                self._json({"ok": True})
             elif p == "/api/select-script": self._select_script()
             elif p == "/api/pick-dir":      self._pick_dir()
             elif p == "/api/build-zip":     self._build_zip()
@@ -1226,7 +1497,6 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._json({"ok": False, "error": str(e)}, 500)
 
-    
     def _upload(self):
         parts = self._read_multipart()
         if "file" not in parts:
@@ -1396,7 +1666,6 @@ class Handler(BaseHTTPRequestHandler):
         self._activate(full, base)
         self._json({"ok": True, "name": os.path.basename(full), "display_path": rel})
 
-
     def _pick_dir(self):
         if sys.platform == "win32":
             try:
@@ -1420,7 +1689,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": f"Не удалось открыть диалог: {e}"})
                 return
         self._json({"ok": False, "error": "Диалог доступен только на Windows — введите путь вручную"})
-
 
     def _build_zip(self):
         data = self._read_json()
@@ -1468,21 +1736,22 @@ class Handler(BaseHTTPRequestHandler):
 
         self._json({"ok": True, "path": zip_path})
 
-
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-
 def main():
-    # 检查更新（在后台，不阻塞启动）
     def update_checker():
         info = check_github_update()
         if info:
             with STATE["lock"]:
                 STATE["update_info"] = info
-            print(f"  ⬆ Доступно обновление: v{info['latest']}")
+            print(f"  ⬆ Доступно обновление: v{info['latest']}", flush=True)
+        else:
+            print("  ✓ Обновлений не найдено", flush=True)
     threading.Thread(target=update_checker, daemon=True).start()
+
+    threading.Thread(target=notif_worker, daemon=True).start()
 
     server = ThreadedHTTPServer((HOST, PORT), Handler)
     url = f"http://{HOST}:{PORT}/"
@@ -1490,8 +1759,8 @@ def main():
     print(f"  🐍 PythonHelper v{__version__}")
     print(f"  Откройте: {url}")
     print(f"  GitHub: {GITHUB_URL}")
-    print(f"  Папка сохранения по умолчанию: {DEFAULT_SAVE_DIR}")
-    print("  Ctrl+C — остановить")
+    print(f"  NOTIF: {NOTIF_URL}")
+    print(f"  Кэш: {NOTIF_CACHE_FILE}")
     print("=" * 60)
     try: webbrowser.open(url)
     except Exception: pass
@@ -1501,7 +1770,6 @@ def main():
         print("\nОстановка...")
         cleanup_temp()
         server.shutdown()
-
 
 if __name__ == "__main__":
     main()
