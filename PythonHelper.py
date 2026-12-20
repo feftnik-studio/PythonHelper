@@ -3,6 +3,7 @@ import sys
 import re
 import ast
 import json
+import time
 import shutil
 import tempfile
 import zipfile
@@ -12,17 +13,25 @@ import webbrowser
 import urllib.request
 import urllib.error
 import traceback
+import argparse
 from datetime import datetime
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 import socketserver
 
-__version__ = "1.2.1"
+__version__ = "1.3"
 GITHUB_REPO = "feftnik-studio/PythonHelper"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
 NOTIF_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/refs/heads/main/NOTIF"
 HOST = "127.0.0.1"
 PORT = 8765
+
+DISCORD_CLIENT_ID = "1584254086528761958"
+DISCORD_CLIENT_ID_FALLBACK = "261e82154b65557446d4c39156649d08cf5a963273586c8cad2772e3c9a28d97"
+
+OPENROUTER_KEY = ""
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MODEL = "openai/gpt-4o-mini"
 
 STDLIB = set(sys.builtin_module_names) | {
     "os","sys","re","json","time","datetime","math","random","threading",
@@ -65,15 +74,44 @@ STATE = {
     "status": "Готов",
     "status_color": "green",
     "busy": False,
+    "stage": 0,  # 0 idle, 1 check, 2 install, 3 run
     "pending_install_prompt": None,
     "process": None,
     "lock": threading.Lock(),
     "update_info": None,
     "notification": None,
+    "theme": "dark",
+    "discord_rpc": True,
+    "use_venv": False,
+    "timeout_sec": 0,
+    "model": OPENROUTER_MODEL,
+    "rpc": None,
+    "rpc_lock": threading.Lock(),
+    "rpc_error": None,
+    "rpc_ready": False,
+    "rpc_status_text": "Не подключено",
+    "project_name": "my_project",
+    "dep_cache": {},       # "pkg" -> (installed, ts)
+    "history": [],         # список запусков
+    "req_file_deps": [],   # зависимости из requirements.txt архива
+    "ai_busy": False,
+    "ai_error": None,
 }
 
 DEFAULT_SAVE_DIR = os.path.join(os.path.expanduser("~"), "PythonHelper_Output")
 NOTIF_CACHE_FILE = os.path.join(tempfile.gettempdir(), "pythonhelper_last_notif.txt")
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pythonhelper.toml")
+LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pythonhelper.log")
+HISTORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "history.json")
+
+# ------------------------- Логирование -------------------------
+
+def file_log(msg):
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+    except Exception:
+        pass
 
 def slog(msg):
     print(f"[NOTIF] {msg}", flush=True)
@@ -83,12 +121,239 @@ def log(text, tag=None):
         STATE["log_lines"].append({"text": text, "tag": tag})
         if len(STATE["log_lines"]) > 5000:
             STATE["log_lines"] = STATE["log_lines"][-3000:]
+    if tag in ("error", "warn"):
+        file_log(f"{tag.upper()}: {text}")
 
-def set_status(text, color="green", busy=False):
+def set_status(text, color="green", busy=False, stage=None):
     with STATE["lock"]:
         STATE["status"] = text
         STATE["status_color"] = color
         STATE["busy"] = busy
+        if stage is not None:
+            STATE["stage"] = stage
+
+# ------------------------- Конфиг -------------------------
+
+def load_config():
+    path = CONFIG_FILE
+    if not os.path.isfile(path):
+        alt = os.path.splitext(path)[0] + ".json"
+        if os.path.isfile(alt):
+            path = alt
+        else:
+            return
+    try:
+        if path.endswith(".json"):
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        else:
+            # простой TOML-парсер key = value
+            data = {}
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if v.lower() in ("true", "false"):
+                        data[k] = v.lower() == "true"
+                    elif v.isdigit():
+                        data[k] = int(v)
+                    else:
+                        data[k] = v
+        if "theme" in data:
+            STATE["theme"] = "light" if data["theme"] == "light" else "dark"
+        if "discord_rpc" in data:
+            STATE["discord_rpc"] = bool(data["discord_rpc"])
+        if "use_venv" in data:
+            STATE["use_venv"] = bool(data["use_venv"])
+        if "timeout" in data:
+            STATE["timeout_sec"] = int(data["timeout"])
+        if "model" in data:
+            STATE["model"] = str(data["model"])
+    except Exception as e:
+        file_log(f"Ошибка чтения конфига: {e}")
+
+def save_history():
+    try:
+        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+            json.dump(STATE["history"][-50:], f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+def load_history():
+    try:
+        if os.path.isfile(HISTORY_FILE):
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                STATE["history"] = json.load(f)[-50:]
+    except Exception:
+        pass
+
+# ------------------------- Discord RPC -------------------------
+
+def _rpc_connect_with(client_id):
+    from pypresence import Presence
+    rpc = Presence(client_id)
+    rpc.connect()
+    return rpc
+
+def _init_rpc():
+    with STATE["rpc_lock"]:
+        old = STATE.get("rpc")
+        STATE["rpc"] = None
+        STATE["rpc_ready"] = False
+    if old:
+        try: old.close()
+        except Exception: pass
+
+    try:
+        import pypresence  # noqa: F401
+    except Exception:
+        with STATE["rpc_lock"]:
+            STATE["rpc_error"] = "pypresence не установлен"
+            STATE["rpc_status_text"] = "pypresence не установлен — pip install pypresence"
+        return False
+
+    last_err = None
+    for cid in (DISCORD_CLIENT_ID, DISCORD_CLIENT_ID_FALLBACK):
+        try:
+            rpc = _rpc_connect_with(cid)
+            with STATE["rpc_lock"]:
+                STATE["rpc"] = rpc
+                STATE["rpc_ready"] = True
+                STATE["rpc_error"] = None
+                STATE["rpc_status_text"] = f"Подключено (ID {cid[:6]}…)"
+            return True
+        except Exception as e:
+            last_err = e
+            continue
+
+    with STATE["rpc_lock"]:
+        STATE["rpc"] = None
+        STATE["rpc_ready"] = False
+        STATE["rpc_error"] = str(last_err) if last_err else "Не удалось подключиться"
+        STATE["rpc_status_text"] = "Discord не запущен или ID неверный"
+    return False
+
+def _rpc_safe_update(**kwargs):
+    if not STATE.get("discord_rpc"):
+        return
+    with STATE["rpc_lock"]:
+        rpc = STATE.get("rpc")
+    if not rpc:
+        if not _init_rpc():
+            return
+        with STATE["rpc_lock"]:
+            rpc = STATE.get("rpc")
+    if not rpc:
+        return
+    try:
+        rpc.update(**kwargs)
+    except Exception as e:
+        file_log(f"RPC update error: {e}")
+        with STATE["rpc_lock"]:
+            STATE["rpc_error"] = str(e)
+            STATE["rpc_ready"] = False
+            STATE["rpc_status_text"] = "Соединение потеряно, переподключаюсь…"
+            try: rpc.close()
+            except Exception: pass
+            STATE["rpc"] = None
+        if _init_rpc():
+            try:
+                with STATE["rpc_lock"]:
+                    STATE["rpc"].update(**kwargs)
+                    STATE["rpc_ready"] = True
+                    STATE["rpc_status_text"] = "Подключено"
+            except Exception:
+                pass
+
+def rpc_activity_project(name):
+    _rpc_safe_update(details="Создаёт проект", state=(name or "my_project")[:120],
+                     large_image="pythonhelper", large_text="PythonHelper", instance=False)
+
+def rpc_activity_run(name):
+    _rpc_safe_update(details="Запустил код", state=(name or "my_script")[:120],
+                     large_image="pythonhelper", large_text="PythonHelper", instance=False)
+
+def rpc_activity_idle():
+    _rpc_safe_update(details="PythonHelper", state="Готов к работе",
+                     large_image="pythonhelper", large_text="PythonHelper", instance=False)
+
+def rpc_worker():
+    while True:
+        try:
+            if STATE.get("discord_rpc"):
+                with STATE["rpc_lock"]:
+                    has_rpc = STATE.get("rpc") is not None
+                if not has_rpc:
+                    _init_rpc()
+        except Exception:
+            pass
+        threading.Event().wait(15)
+
+# ------------------------- Зависимости -------------------------
+
+def parse_requirements(text):
+    reqs = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        reqs.append(line)
+    return reqs
+
+def normalize_pkg_name(s):
+    return re.split(r"[=<>!~ ]", s.strip())[0].strip().lower().replace("-", "_")
+
+def _installed_version(pkg_name):
+    try:
+        out = subprocess.run(
+            [sys.executable, "-c",
+             f"import importlib.metadata as m; print(m.version('{pkg_name}'))"],
+            capture_output=True, text=True, timeout=8
+        )
+        if out.returncode == 0:
+            return out.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+def _ver_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "0")[:4])
+
+def version_matches(installed, spec):
+    m = re.match(r"^([A-Za-z0-9_.\-]+)\s*==\s*([0-9A-Za-z_.\-]+)$", spec.strip())
+    if not m:
+        return True
+    want = m.group(2)
+    if not installed:
+        return False
+    return _ver_tuple(installed) == _ver_tuple(want)
+
+def module_installed(name, spec=None):
+    cache = STATE["dep_cache"]
+    key = f"{name}|{spec or ''}"
+    now = time.time()
+    if key in cache:
+        ok, ts = cache[key]
+        if now - ts < 120:
+            return ok
+    try:
+        subprocess.run([sys.executable, "-c", f"import {name}"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=8, check=True)
+        ok = True
+        if spec and "==" in spec:
+            pkg_name = normalize_pkg_name(spec)
+            installed = _installed_version(pkg_name)
+            ok = version_matches(installed, spec)
+        cache[key] = (ok, now)
+        return ok
+    except Exception:
+        cache[key] = (False, now)
+        return False
 
 def detect_imports(content):
     imports = set()
@@ -112,15 +377,6 @@ def detect_imports(content):
     third_party = {i for i in imports if i and i not in STDLIB}
     return sorted(i for i in third_party if not module_installed(i))
 
-def module_installed(name):
-    try:
-        subprocess.run([sys.executable, "-c", f"import {name}"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       timeout=8, check=True)
-        return True
-    except Exception:
-        return False
-
 def import_to_package(imp):
     return IMPORT_TO_PACKAGE.get(imp, imp)
 
@@ -136,10 +392,38 @@ def cleanup_temp():
     if td and os.path.isdir(td):
         shutil.rmtree(td, ignore_errors=True)
     STATE["temp_dir"] = None
+    STATE["req_file_deps"] = []
 
 def safe_dirname(s):
     s = re.sub(r"[^\w\-. ]+", "_", s, flags=re.UNICODE).strip()
     return s or "my_script"
+
+# ------------------------- venv -------------------------
+
+def venv_python(work_dir):
+    for name in ("python.exe", "python"):
+        p = os.path.join(work_dir, ".venv", "Scripts" if os.name == "nt" else "bin", name)
+        if os.path.isfile(p):
+            return p
+    return None
+
+def ensure_venv(work_dir):
+    venv_dir = os.path.join(work_dir, ".venv")
+    py = venv_python(work_dir)
+    if py:
+        return py
+    try:
+        subprocess.run([sys.executable, "-m", "venv", venv_dir],
+                       capture_output=True, text=True, timeout=120)
+        py = venv_python(work_dir)
+        if py:
+            file_log(f"Создано venv: {venv_dir}")
+            return py
+    except Exception as e:
+        file_log(f"Ошибка создания venv: {e}")
+    return None
+
+# ------------------------- Обновления/уведомления -------------------------
 
 def check_github_update():
     api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -181,64 +465,109 @@ def save_last_notif(text, acked):
     try:
         with open(NOTIF_CACHE_FILE, "w", encoding="utf-8") as f:
             f.write(f"{text}|||{'1' if acked else '0'}")
-        slog(f"Кэш сохранён: {NOTIF_CACHE_FILE}")
-    except Exception as e:
-        slog(f"ОШИБКА сохранения кэша: {e}")
+    except Exception:
+        pass
 
 def fetch_notification():
-    slog(f"Запрашиваю {NOTIF_URL}")
     try:
         req = urllib.request.Request(
             NOTIF_URL,
             headers={"User-Agent": f"PythonHelper/{__version__}", "Cache-Control": "no-cache"}
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
-            slog(f"HTTP {resp.status}")
             if resp.status != 200:
                 return None
             text = resp.read().decode("utf-8", "ignore").strip()
-            slog(f"Текст: {text[:120]!r}")
             return text or None
-    except urllib.error.HTTPError as e:
-        slog(f"HTTPError {e.code}: {e.reason}")
-        return None
-    except urllib.error.URLError as e:
-        slog(f"URLError: {e.reason}")
-        return None
-    except Exception as e:
-        slog(f"Ошибка: {type(e).__name__}: {e}")
+    except Exception:
         return None
 
 def notif_worker():
-    slog("Поток уведомлений запущен")
     while True:
         try:
             text = fetch_notification()
             if not text:
-                slog("Пустой ответ — жду 60 сек")
                 threading.Event().wait(60)
                 continue
             cached_text, acked = load_last_notif()
-            norm_new = normalize_text(text)
-            norm_cached = normalize_text(cached_text) if cached_text else ""
-            slog(f"Нормализованный новый:    {norm_new!r}")
-            slog(f"Нормализованный кэш:      {norm_cached!r}")
-            slog(f"acked={acked}")
-
-            if norm_cached == norm_new and acked:
-                slog("Текст идентичен и уже подтверждён — не показываю")
+            if normalize_text(cached_text or "") == normalize_text(text) and acked:
+                pass
             else:
-                slog("!!! УСТАНАВЛИВАЮ УВЕДОМЛЕНИЕ ДЛЯ ПОКАЗА !!!")
                 with STATE["lock"]:
                     STATE["notification"] = {"text": text, "id": id(text)}
                 log(f"🔔 Уведомление: {text}", "warn")
-        except Exception as e:
-            slog(f"Критическая ошибка: {e}")
-            traceback.print_exc()
+        except Exception:
+            pass
         threading.Event().wait(60)
 
+# ------------------------- OpenRouter AI -------------------------
+
+def ai_generate(prompt_text, model=None):
+    if not prompt_text.strip():
+        return {"ok": False, "error": "Пустой промпт"}
+    system = (
+        "Ты — Python-ассистент в инструменте PythonHelper. "
+        "Пользователь опишет, что должен делать скрипт. "
+        "Ответ строго в таком формате, без пояснений вне блоков:\n"
+        "===REQUIREMENTS===\n"
+        "<по одной зависимости на строку, или пусто>\n"
+        "===CODE===\n"
+        "<полный Python-код>\n"
+        "Сначала зависимости (requirements), потом код. "
+        "Только Python, без Markdown-обёрток ```."
+    )
+    payload = {
+        "model": model or STATE.get("model") or OPENROUTER_MODEL,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt_text},
+        ],
+        "temperature": 0.2,
+    }
+    req = urllib.request.Request(
+        OPENROUTER_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {OPENROUTER_KEY}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": GITHUB_URL,
+            "X-Title": "PythonHelper",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        if not content:
+            return {"ok": False, "error": "Пустой ответ от модели"}
+        # парсим
+        reqs, code = "", ""
+        if "===REQUIREMENTS===" in content and "===CODE===" in content:
+            r_part, c_part = content.split("===CODE===", 1)
+            r_part = r_part.split("===REQUIREMENTS===", 1)[1]
+            reqs = r_part.strip()
+            code = c_part.strip()
+        else:
+            code = content.strip()
+        # убрать markdown-обёртки, если модель всё же вставила
+        code = re.sub(r"^```(?:python)?\s*", "", code)
+        code = re.sub(r"\s*```$", "", code)
+        return {"ok": True, "requirements": reqs, "code": code}
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", "ignore")
+        except Exception:
+            pass
+        return {"ok": False, "error": f"HTTP {e.code}: {body[:300]}"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+# ------------------------- HTML -------------------------
+
 INDEX_HTML = r"""<!DOCTYPE html>
-<html lang="ru">
+<html lang="ru" data-theme="dark">
 <head>
 <meta charset="UTF-8">
 <title>PythonHelper</title>
@@ -249,17 +578,19 @@ INDEX_HTML = r"""<!DOCTYPE html>
   --surface-hi:#313244; --overlay:#6c7086; --text:#e5e5f0; --subtext:#a6adc8;
   --blue:#89b4fa; --green:#a6e3a1; --yellow:#f9e2af; --red:#f38ba8;
   --mauve:#cba6f7; --peach:#fab387; --teal:#94e2d5; --pink:#f5c2e7;
-  --glow-blue:rgba(137,180,250,.35);
-  --glow-green:rgba(166,227,161,.35);
-  --glow-red:rgba(243,139,168,.35);
+}
+html[data-theme="light"]{
+  --bg:#f5f6fa; --bg-alt:#eceef5; --surface:#ffffff; --surface-hl:#e8ebf3;
+  --surface-hi:#dde1ec; --overlay:#7a8199; --text:#1b1d29; --subtext:#4a4f66;
+  --blue:#2f6fdb; --green:#2e9e5b; --yellow:#b58900; --red:#d1495b;
+  --mauve:#7c4dff; --peach:#d97a2b; --teal:#0f8f8f; --pink:#c2185b;
 }
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{height:100%}
 body{
   background:var(--bg);color:var(--text);
   font-family:'Segoe UI',system-ui,-apple-system,sans-serif;
-  overflow:hidden;
-  -webkit-font-smoothing:antialiased;
+  overflow:hidden;-webkit-font-smoothing:antialiased;
 }
 body::before{
   content:'';position:fixed;inset:0;pointer-events:none;
@@ -276,16 +607,14 @@ body::before{
   border-right:1px solid rgba(255,255,255,.05);
   box-shadow:4px 0 24px rgba(0,0,0,.3);
 }
-.brand{
-  padding:24px 20px;display:flex;align-items:center;gap:14px;
-  border-bottom:1px solid rgba(255,255,255,.05);
-}
+.brand{padding:24px 20px;display:flex;align-items:center;gap:14px;
+  border-bottom:1px solid rgba(255,255,255,.05);}
 .brand-logo{
   width:48px;height:48px;border-radius:14px;flex-shrink:0;
   background:linear-gradient(135deg,var(--green) 0%,var(--teal) 50%,var(--blue) 100%);
   display:flex;align-items:center;justify-content:center;font-size:26px;
   box-shadow:0 8px 24px rgba(166,227,161,.4), inset 0 1px 0 rgba(255,255,255,.2);
-  animation:pulse 3s ease-in-out infinite;
+  animation:pulse 3s ease-in-out infinite;cursor:pointer;text-decoration:none;
 }
 @keyframes pulse{
   0%,100%{box-shadow:0 8px 24px rgba(166,227,161,.4), inset 0 1px 0 rgba(255,255,255,.2)}
@@ -295,8 +624,9 @@ body::before{
   font-size:17px;font-weight:800;color:var(--text);
   background:linear-gradient(135deg,#fff,var(--subtext));
   -webkit-background-clip:text;-webkit-text-fill-color:transparent;
-  background-clip:text;
+  background-clip:text;text-decoration:none;display:block;
 }
+.brand-name:hover{opacity:.8}
 .brand-ver{font-size:11px;color:var(--overlay);margin-top:3px;font-weight:600}
 
 .nav{padding:16px 12px;flex:1;overflow-y:auto}
@@ -338,6 +668,7 @@ body::before{
   border-bottom:1px solid rgba(255,255,255,.05);
   position:relative;z-index:10;
 }
+html[data-theme="light"] .topbar{background:rgba(255,255,255,.7)}
 .page-title{font-size:20px;font-weight:800;letter-spacing:-.3px}
 .page-sub{font-size:12px;color:var(--overlay);margin-top:3px}
 .top-status{
@@ -358,19 +689,16 @@ body::before{
 .content{flex:1;overflow-y:auto;padding:28px 32px;position:relative}
 .content::-webkit-scrollbar,.term-body::-webkit-scrollbar,
 .code-area::-webkit-scrollbar,.nav::-webkit-scrollbar,
-.script-list::-webkit-scrollbar{width:12px}
+.script-list::-webkit-scrollbar,.line-numbers::-webkit-scrollbar{width:12px}
 .content::-webkit-scrollbar-thumb,.term-body::-webkit-scrollbar-thumb,
 .code-area::-webkit-scrollbar-thumb,.nav::-webkit-scrollbar-thumb,
-.script-list::-webkit-scrollbar-thumb{
-  background:var(--surface-hl);border-radius:6px;
+.script-list::-webkit-scrollbar-thumb,.line-numbers::-webkit-scrollbar-thumb{
+  background:var(--surface-hi);border-radius:6px;
   border:3px solid transparent;background-clip:padding-box;
-}
-.content::-webkit-scrollbar-thumb:hover,.term-body::-webkit-scrollbar-thumb:hover{
-  background:var(--surface-hi);background-clip:padding-box;border:3px solid transparent;
 }
 .content::-webkit-scrollbar-track,.term-body::-webkit-scrollbar-track,
 .code-area::-webkit-scrollbar-track,.nav::-webkit-scrollbar-track,
-.script-list::-webkit-scrollbar-track{background:transparent}
+.script-list::-webkit-scrollbar-track,.line-numbers::-webkit-scrollbar-track{background:transparent}
 
 .btn{
   display:inline-flex;align-items:center;gap:8px;
@@ -390,10 +718,7 @@ body::before{
   box-shadow:0 6px 20px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.2);
 }
 .btn:active:not(:disabled){transform:translateY(0);transition:transform .05s}
-.btn:disabled{
-  opacity:.35;cursor:not-allowed;
-  box-shadow:none;transform:none;
-}
+.btn:disabled{opacity:.35;cursor:not-allowed;box-shadow:none;transform:none;}
 .btn.blue{background:linear-gradient(135deg,#89b4fa,#74a8f0)}
 .btn.green{background:linear-gradient(135deg,#a6e3a1,#8bd886)}
 .btn.mauve{background:linear-gradient(135deg,#cba6f7,#b88ef3)}
@@ -457,7 +782,7 @@ body::before{
 .badge.warn{color:var(--yellow);background:rgba(249,226,175,.12);border-color:rgba(249,226,175,.25)}
 
 .dropzone{
-  border:2px dashed var(--surface-hl);border-radius:18px;
+  border:2px dashed var(--surface-hi);border-radius:18px;
   padding:40px;text-align:center;color:var(--overlay);
   transition:all .3s cubic-bezier(.4,0,.2,1);cursor:pointer;margin-bottom:20px;
   background:rgba(255,255,255,.01);
@@ -539,24 +864,30 @@ body::before{
 .code-wrap{
   position:relative;background:var(--bg-alt);border-radius:14px;
   border:1px solid rgba(255,255,255,.06);overflow:hidden;display:flex;
-  transition:all .2s;
+  transition:all .2s;width:100%;height:560px;
 }
 .code-wrap:focus-within{
   border-color:var(--blue);
   box-shadow:0 0 0 3px rgba(137,180,250,.15);
 }
 .line-numbers{
-  padding:16px 12px 16px 16px;background:rgba(0,0,0,.2);
+  padding:16px 8px 16px 12px;background:rgba(0,0,0,.2);
   color:var(--overlay);font-family:'JetBrains Mono','Consolas',monospace;
-  font-size:13px;line-height:1.6;text-align:right;user-select:none;
-  border-right:1px solid rgba(255,255,255,.05);min-width:50px;
+  font-size:13px;line-height:20px;text-align:right;user-select:none;
+  border-right:1px solid rgba(255,255,255,.05);
+  min-width:56px;width:56px;flex-shrink:0;
+  overflow:hidden;height:100%;
+}
+.line-numbers div{
+  height:20px;line-height:20px;white-space:nowrap;
 }
 .code-area{
-  flex:1;padding:16px;background:transparent;border:none;outline:none;
+  flex:1;min-width:0;padding:16px;background:transparent;border:none;outline:none;
   color:var(--text);font-family:'JetBrains Mono','Consolas','Monaco',monospace;
-  font-size:13px;line-height:1.6;resize:none;
-  min-height:400px;max-height:540px;overflow-y:auto;
+  font-size:13px;line-height:20px;resize:none;
+  height:100%;overflow:auto;
   white-space:pre;tab-size:4;
+  display:block;width:100%;
 }
 .code-area::selection{background:rgba(137,180,250,.35)}
 
@@ -565,7 +896,7 @@ textarea.deps{
   border:1px solid rgba(255,255,255,.06);
   background:var(--bg-alt);color:var(--text);
   font-family:'JetBrains Mono','Consolas',monospace;font-size:13px;
-  outline:none;resize:vertical;min-height:120px;line-height:1.7;
+  outline:none;resize:vertical;min-height:110px;line-height:1.7;
   transition:all .2s;
 }
 textarea.deps:focus{
@@ -578,9 +909,7 @@ textarea.deps::placeholder{color:var(--overlay)}
 .dir-row{display:flex;gap:8px}
 .dir-row .input{flex:1}
 
-.hint{
-  font-size:11.5px;color:var(--overlay);margin-top:8px;line-height:1.6;
-}
+.hint{font-size:11.5px;color:var(--overlay);margin-top:8px;line-height:1.6;}
 .hint code{
   background:var(--bg-alt);padding:2px 8px;border-radius:6px;
   font-family:'Consolas',monospace;color:var(--teal);
@@ -641,9 +970,7 @@ textarea.deps::placeholder{color:var(--overlay)}
   font-size:20px;margin-bottom:14px;font-weight:800;
   display:flex;align-items:center;gap:10px;
 }
-.modal p{
-  color:var(--subtext);margin-bottom:22px;line-height:1.65;font-size:14px;
-}
+.modal p{color:var(--subtext);margin-bottom:22px;line-height:1.65;font-size:14px;}
 .modal .pkgs{
   background:var(--bg-alt);border-radius:12px;padding:14px;
   font-family:'Consolas',monospace;font-size:13px;color:var(--blue);
@@ -699,15 +1026,57 @@ textarea.deps::placeholder{color:var(--overlay)}
   box-shadow:0 24px 80px rgba(0,0,0,.7), 0 0 0 1px rgba(166,227,161,.2), 0 0 80px rgba(166,227,161,.15);
 }
 .update-modal h2{color:var(--green)}
+
+/* settings */
+.settings-row{
+  display:flex;align-items:center;justify-content:space-between;
+  gap:16px;padding:14px 0;
+  border-bottom:1px solid rgba(255,255,255,.06);
+}
+html[data-theme="light"] .settings-row{border-bottom-color:rgba(0,0,0,.08)}
+.settings-row:last-child{border-bottom:none}
+.settings-label{font-size:14px;font-weight:600}
+.settings-desc{font-size:12px;color:var(--overlay);margin-top:3px}
+.switch{
+  position:relative;width:52px;height:28px;flex-shrink:0;
+  background:var(--surface-hi);border-radius:100px;cursor:pointer;
+  transition:background .2s;
+}
+.switch.on{background:var(--green)}
+.switch::after{
+  content:'';position:absolute;top:3px;left:3px;
+  width:22px;height:22px;border-radius:50%;background:#fff;
+  transition:transform .2s;
+}
+.switch.on::after{transform:translateX(24px)}
+.theme-btns{display:flex;gap:8px}
+.theme-btn{
+  padding:8px 14px;border-radius:10px;border:1px solid rgba(255,255,255,.1);
+  background:var(--surface);color:var(--text);cursor:pointer;
+  font-family:inherit;font-size:12px;font-weight:700;transition:all .2s;
+}
+.theme-btn.active{border-color:var(--blue);color:var(--blue);box-shadow:0 0 0 2px rgba(137,180,250,.2)}
+.discord-link{
+  color:var(--blue);text-decoration:none;font-weight:700;
+  display:inline-flex;align-items:center;gap:6px;
+}
+.discord-link:hover{text-decoration:underline}
+.rpc-status{font-size:12px;color:var(--overlay);margin-top:6px}
+.ai-box{
+  background:var(--bg-alt);border-radius:12px;padding:16px;margin-bottom:16px;
+  border:1px solid rgba(203,166,247,.2);
+}
+.ai-row{display:flex;gap:8px;margin-top:10px}
+.ai-row .input{flex:1}
 </style>
 </head>
 <body>
 <div class="app">
   <aside class="sidebar">
     <div class="brand">
-      <div class="brand-logo">🐍</div>
+      <a class="brand-logo" id="brandLogo" href="https://github.com/feftnik-studio/PythonHelper" target="_blank" title="PythonHelper на GitHub">🐍</a>
       <div>
-        <div class="brand-name">PythonHelper</div>
+        <a class="brand-name" id="brandName" href="https://github.com/feftnik-studio/PythonHelper" target="_blank" title="PythonHelper на GitHub">PythonHelper</a>
         <div class="brand-ver">v__VERSION__ · web</div>
       </div>
     </div>
@@ -717,6 +1086,9 @@ textarea.deps::placeholder{color:var(--overlay)}
       </div>
       <div class="nav-item" data-tab="creator">
         <span class="nav-icon">🛠️</span> Создатель скриптов
+      </div>
+      <div class="nav-item" data-tab="settings">
+        <span class="nav-icon">⚙️</span> Настройки
       </div>
     </nav>
     <div class="sidebar-footer">
@@ -779,6 +1151,20 @@ textarea.deps::placeholder{color:var(--overlay)}
       <div class="tab" id="tab-creator">
         <div class="creator-grid">
           <div>
+            <div class="ai-box">
+              <div style="font-weight:800;margin-bottom:8px">🤖 ИИ-помощник (OpenRouter)</div>
+              <div class="hint" style="margin-top:0">Опишите, что должен делать скрипт. ИИ сначала выдаст зависимости (requirements), затем код, и всё вставится автоматически.</div>
+              <div class="ai-row">
+                <input class="input" id="ai_prompt" placeholder="Например: скрипт, который скачивает курс USD и пишет в csv">
+                <button class="btn mauve" id="aiBtn" onclick="aiGenerate()">✨ Сгенерировать</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label>Имя проекта (название ZIP-архива)</label>
+              <input class="input" id="cr_project" placeholder="my_project" value="my_project">
+            </div>
+
             <div class="field">
               <label>Имя скрипта (без .py)</label>
               <input class="input" id="cr_name" placeholder="my_script" value="my_script">
@@ -790,18 +1176,9 @@ textarea.deps::placeholder{color:var(--overlay)}
                 <button class="btn ghost" onclick="importToEditor()">📂 Добавить файл в редактор</button>
               </div>
               <div class="code-wrap">
-                <div class="line-numbers" id="lineNumbers">1</div>
-                <textarea class="code-area" id="cr_code" spellcheck="false"
-placeholder="# Ваш Python-код
-# Например:
-import requests
-
-def main():
-    r = requests.get('https://api.github.com')
-    print('Статус:', r.status_code)
-
-if __name__ == '__main__':
-    main()"></textarea>
+                <div class="line-numbers" id="lineNumbers"></div>
+                <textarea class="code-area" id="cr_code" spellcheck="false" wrap="off"
+placeholder="# Ваш Python-код"></textarea>
               </div>
             </div>
           </div>
@@ -831,7 +1208,7 @@ lxml"></textarea>
                 <div><span class="fname" id="prev_name">my_script.py</span></div>
                 <div><span class="fname">requirements.txt</span></div>
                 <div style="color:var(--overlay);margin-top:8px">→ упакуется в</div>
-                <div><span class="fname" id="prev_zip">my_script.zip</span></div>
+                <div><span class="fname" id="prev_zip">my_project.zip</span></div>
               </div>
             </div>
 
@@ -842,6 +1219,75 @@ lxml"></textarea>
               <div>✓ Архив готов!</div>
               <div class="path" id="zipPath"></div>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="tab" id="tab-settings">
+        <div class="card">
+          <div class="card-title">Оформление</div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Тема</div>
+              <div class="settings-desc">Тёмная или светлая</div>
+            </div>
+            <div class="theme-btns">
+              <button class="theme-btn" id="themeDark" onclick="setTheme('dark')">🌙 Тёмная</button>
+              <button class="theme-btn" id="themeLight" onclick="setTheme('light')">☀️ Светлая</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Discord Rich Presence</div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Включить Discord RPC</div>
+              <div class="settings-desc">Показывает статус в Discord: «Создаёт проект» или «Запустил код»</div>
+              <div class="rpc-status" id="rpcStatus">Статус: проверяется...</div>
+            </div>
+            <div class="switch" id="rpcSwitch" onclick="toggleRpc()"></div>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Установить pypresence</div>
+              <div class="settings-desc">Нужен для работы Discord RPC</div>
+            </div>
+            <button class="btn ghost" onclick="installPyPresence()">pip install pypresence</button>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Переподключить RPC</div>
+              <div class="settings-desc">Закрыть и заново открыть соединение с Discord</div>
+            </div>
+            <button class="btn ghost" onclick="reconnectRpc()">↻ Переподключить</button>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">PythonHelper на GitHub</div>
+              <div class="settings-desc">Репозиторий проекта</div>
+            </div>
+            <a class="discord-link" href="https://github.com/feftnik-studio/PythonHelper" target="_blank">
+              🔗 feftnik-studio/PythonHelper
+            </a>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Запуск и окружение</div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Использовать venv</div>
+              <div class="settings-desc">Создавать .venv рядом со скриптом и запускать в нём</div>
+            </div>
+            <div class="switch" id="venvSwitch" onclick="toggleVenv()"></div>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Модель OpenRouter</div>
+              <div class="settings-desc">Например: openai/gpt-4o-mini</div>
+            </div>
+            <input class="input" id="setModel" style="max-width:260px" onchange="saveModel()">
           </div>
         </div>
       </div>
@@ -910,6 +1356,9 @@ lxml"></textarea>
 <input type="file" id="importFileInput" style="display:none" accept=".py,.txt">
 
 <script>
+const GITHUB_URL = "https://github.com/feftnik-studio/PythonHelper";
+const LS_KEY = "pythonhelper_draft_v3";
+
 const state = {
   scriptSelected: false,
   lastLogCount: 0,
@@ -919,6 +1368,9 @@ const state = {
   _installPromptShown: false,
   _notifShownId: null,
   _updateShown: false,
+  theme: "dark",
+  discordRpc: true,
+  useVenv: false,
 };
 
 async function api(path, opts={}) {
@@ -941,6 +1393,97 @@ function setStatus(text, color='green', busy=false){
   if(busy) pb.classList.add('active'); else pb.classList.remove('active');
 }
 
+function applyTheme(theme){
+  state.theme = theme;
+  document.documentElement.setAttribute('data-theme', theme);
+  document.getElementById('themeDark').classList.toggle('active', theme === 'dark');
+  document.getElementById('themeLight').classList.toggle('active', theme === 'light');
+}
+function setTheme(theme){ applyTheme(theme); saveSettings(); }
+function saveSettings(){
+  api('/api/settings', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({
+      theme: state.theme,
+      discord_rpc: state.discordRpc,
+      use_venv: state.useVenv
+    })
+  }).catch(()=>{});
+}
+
+function updateRpcUi(enabled){
+  state.discordRpc = enabled;
+  document.getElementById('rpcSwitch').classList.toggle('on', enabled);
+}
+function toggleRpc(){ updateRpcUi(!state.discordRpc); saveSettings(); }
+
+function updateVenvUi(enabled){
+  state.useVenv = enabled;
+  document.getElementById('venvSwitch').classList.toggle('on', enabled);
+}
+function toggleVenv(){ updateVenvUi(!state.useVenv); saveSettings(); }
+
+async function installPyPresence(){
+  toast('Устанавливаю pypresence...', 'warn');
+  const res = await api('/api/install', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({packages:['pypresence']})
+  });
+  if(res.ok){
+    toast('pypresence установлен. RPC подключается...', 'success');
+    await reconnectRpc();
+  } else {
+    toast('Не удалось установить: ' + (res.error || ''), 'error');
+  }
+}
+
+async function reconnectRpc(){
+  const r = await api('/api/rpc-reconnect', {method:'POST'});
+  if(r.ready) toast('RPC подключён', 'success');
+  else toast('RPC не подключён — проверьте Discord и pypresence', 'warn');
+}
+
+async function saveModel(){
+  const model = document.getElementById('setModel').value.trim();
+  await api('/api/settings', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({model})
+  });
+  toast('Модель сохранена', 'success');
+}
+
+// ---------- Черновик редактора ----------
+function saveDraft(){
+  try{
+    const draft = {
+      project: document.getElementById('cr_project').value,
+      name: document.getElementById('cr_name').value,
+      code: document.getElementById('cr_code').value,
+      deps: document.getElementById('cr_deps').value,
+      dir: document.getElementById('cr_dir').value,
+    };
+    localStorage.setItem(LS_KEY, JSON.stringify(draft));
+  }catch(e){}
+}
+function loadDraft(){
+  try{
+    const raw = localStorage.getItem(LS_KEY);
+    if(!raw) return false;
+    const d = JSON.parse(raw);
+    if(d.project !== undefined) document.getElementById('cr_project').value = d.project;
+    if(d.name !== undefined) document.getElementById('cr_name').value = d.name;
+    if(d.code !== undefined) document.getElementById('cr_code').value = d.code;
+    if(d.deps !== undefined) document.getElementById('cr_deps').value = d.deps;
+    if(d.dir !== undefined) document.getElementById('cr_dir').value = d.dir;
+    return true;
+  }catch(e){ return false; }
+}
+window.addEventListener('beforeunload', saveDraft);
+
+// ---------- Навигация ----------
 document.querySelectorAll('.nav-item').forEach(item => {
   item.onclick = () => {
     document.querySelectorAll('.nav-item').forEach(x => x.classList.remove('active'));
@@ -948,14 +1491,69 @@ document.querySelectorAll('.nav-item').forEach(item => {
     const tab = item.dataset.tab;
     document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
     document.getElementById('tab-' + tab).classList.add('active');
-    document.getElementById('pageTitle').textContent =
-      tab === 'run' ? 'Запуск скриптов' : 'Создатель скриптов';
-    document.getElementById('pageSub').textContent =
-      tab === 'run'
-        ? 'Загружайте .py или .zip и запускайте с автопроверкой зависимостей'
-        : 'Напишите скрипт, добавьте зависимости и соберите ZIP';
+    const titles = {
+      run: ['Запуск скриптов','Загружайте .py или .zip и запускайте с автопроверкой зависимостей'],
+      creator: ['Создатель скриптов','Напишите скрипт, добавьте зависимости и соберите ZIP'],
+      settings: ['Настройки','Тема, Discord RPC и ссылки']
+    };
+    document.getElementById('pageTitle').textContent = titles[tab][0];
+    document.getElementById('pageSub').textContent = titles[tab][1];
+    if(tab === 'creator'){
+      rpcActivity('project');
+      saveDraft();
+      updateLineNumbers();
+    }
   };
 });
+
+async function rpcActivity(kind){
+  try{
+    await api('/api/rpc-activity', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        kind: kind,
+        project: document.getElementById('cr_project').value || 'my_project',
+        script: document.getElementById('cr_name').value || 'my_script'
+      })
+    });
+  }catch(e){}
+}
+
+// ---------- AI ----------
+async function aiGenerate(){
+  const prompt = document.getElementById('ai_prompt').value.trim();
+  if(!prompt){ toast('Введите промпт', 'warn'); return; }
+  const btn = document.getElementById('aiBtn');
+  btn.disabled = true;
+  btn.textContent = '⏳ Генерация...';
+  try{
+    const res = await api('/api/ai', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({prompt})
+    });
+    if(res.ok){
+      if(res.requirements !== undefined){
+        document.getElementById('cr_deps').value = res.requirements || '';
+      }
+      if(res.code !== undefined){
+        document.getElementById('cr_code').value = res.code || '';
+      }
+      updateLineNumbers();
+      saveDraft();
+      refreshPreview();
+      toast('Код и зависимости вставлены', 'success');
+    } else {
+      toast('Ошибка ИИ: ' + (res.error || ''), 'error');
+    }
+  }catch(e){
+    toast('Ошибка сети', 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '✨ Сгенерировать';
+  }
+}
 
 function addLine(text, tag=null){
   const body = document.getElementById('termBody');
@@ -1139,6 +1737,7 @@ async function runScript(){
   setStatus('Выполняется...', 'yellow', true);
   document.getElementById('runBtn').disabled = true;
   document.getElementById('stopBtn').disabled = false;
+  rpcActivity('run');
   const res = await api('/api/run', {method:'POST'});
   if(!res.ok){
     toast(res.error || 'Ошибка запуска', 'error');
@@ -1233,7 +1832,7 @@ async function poll(){
       document.getElementById('updateText').textContent =
         `Доступна новая версия PythonHelper: v${info.latest}. Текущая: v${res.version}. Скачать с GitHub?`;
       const go = document.getElementById('updateGo');
-      go.dataset.url = info.url || 'https://github.com/feftnik-studio/PythonHelper';
+      go.dataset.url = info.url || GITHUB_URL;
       document.getElementById('updateModal').classList.add('show');
     }
 
@@ -1260,6 +1859,10 @@ async function poll(){
         }
       }
     }
+
+    if(res.rpc_status_text){
+      document.getElementById('rpcStatus').textContent = 'Статус: ' + res.rpc_status_text;
+    }
   }catch(e){}
 }
 setInterval(poll, 800);
@@ -1270,10 +1873,14 @@ const lineNumbers = document.getElementById('lineNumbers');
 function updateLineNumbers(){
   const count = codeArea.value.split('\n').length;
   let html = '';
-  for(let i=1; i<=Math.max(count,1); i++) html += i + '\n';
-  lineNumbers.textContent = html;
+  for(let i=1; i<=Math.max(count,1); i++) html += '<div>' + i + '</div>';
+  lineNumbers.innerHTML = html;
+  lineNumbers.scrollTop = codeArea.scrollTop;
 }
-codeArea.addEventListener('input', updateLineNumbers);
+codeArea.addEventListener('input', () => {
+  updateLineNumbers();
+  saveDraft();
+});
 codeArea.addEventListener('scroll', () => {
   lineNumbers.scrollTop = codeArea.scrollTop;
 });
@@ -1284,7 +1891,13 @@ codeArea.addEventListener('keydown', e => {
     codeArea.value = codeArea.value.substring(0,s) + '    ' + codeArea.value.substring(en);
     codeArea.selectionStart = codeArea.selectionEnd = s + 4;
     updateLineNumbers();
+    saveDraft();
   }
+});
+
+['cr_project','cr_name','cr_deps','cr_dir'].forEach(id => {
+  const el = document.getElementById(id);
+  if(el) el.addEventListener('input', () => { saveDraft(); refreshPreview(); });
 });
 
 document.getElementById('cr_deps').addEventListener('keydown', e => {
@@ -1294,24 +1907,25 @@ document.getElementById('cr_deps').addEventListener('keydown', e => {
     const s = t.selectionStart;
     t.value = t.value.substring(0,s) + '    ' + t.value.substring(t.selectionEnd);
     t.selectionStart = t.selectionEnd = s + 4;
+    saveDraft();
   }
 });
 
 function refreshPreview(){
+  const proj = (document.getElementById('cr_project').value || 'my_project')
+                .replace(/\.zip$/i, '').trim() || 'my_project';
   const name = (document.getElementById('cr_name').value || 'my_script')
                 .replace(/\.py$/i, '').trim() || 'my_script';
   document.getElementById('prev_name').textContent = name + '.py';
-  document.getElementById('prev_zip').textContent = name + '.zip';
+  document.getElementById('prev_zip').textContent = proj + '.zip';
 }
-['cr_name'].forEach(id => {
-  document.getElementById(id).addEventListener('input', refreshPreview);
-});
 
 async function pickDir(){
   toast('Открываю диалог выбора папки на сервере...', 'warn');
   const res = await api('/api/pick-dir', {method:'POST'});
   if(res.ok && res.path){
     document.getElementById('cr_dir').value = res.path;
+    saveDraft();
     toast('Папка выбрана', 'success');
   } else if(res.error){
     toast(res.error, 'error');
@@ -1319,11 +1933,13 @@ async function pickDir(){
 }
 
 async function buildZip(){
+  const project = (document.getElementById('cr_project').value || '').trim();
   const name = (document.getElementById('cr_name').value || '').trim();
   const code = codeArea.value;
   const depsRaw = document.getElementById('cr_deps').value;
   const dir = document.getElementById('cr_dir').value.trim();
 
+  if(!project){ toast('Введите имя проекта', 'warn'); return; }
   if(!name){ toast('Введите имя скрипта', 'warn'); return; }
   if(!code.trim()){ toast('Код пустой', 'warn'); return; }
 
@@ -1335,12 +1951,13 @@ async function buildZip(){
     const res = await api('/api/build-zip', {
       method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({name, code, deps: depsRaw, dir})
+      body: JSON.stringify({project, name, code, deps: depsRaw, dir})
     });
     if(res.ok){
       document.getElementById('zipResult').classList.add('show');
       document.getElementById('zipPath').textContent = res.path;
       toast('ZIP собран!', 'success');
+      rpcActivity('project');
     } else {
       toast(res.error || 'Ошибка', 'error');
     }
@@ -1363,14 +1980,28 @@ function importToEditor(){
     const sep = current && !current.endsWith('\n') ? '\n\n' : '\n';
     codeArea.value = current + sep + '# --- из ' + file.name + ' ---\n' + text;
     updateLineNumbers();
+    saveDraft();
     toast('Файл добавлен в редактор', 'success');
   };
   input.click();
 }
 
 (async function init(){
+  try{
+    const cfg = await api('/api/settings');
+    applyTheme(cfg.theme || 'dark');
+    updateRpcUi(cfg.discord_rpc !== false);
+    updateVenvUi(cfg.use_venv === true);
+    document.getElementById('setModel').value = cfg.model || 'openai/gpt-4o-mini';
+  }catch(e){
+    applyTheme('dark');
+    updateRpcUi(true);
+  }
+
+  loadDraft();
   updateLineNumbers();
   refreshPreview();
+
   try{
     const info = await api('/api/state');
     document.getElementById('defaultDir').textContent = info.default_dir || '';
@@ -1381,13 +2012,17 @@ function importToEditor(){
       const link = document.getElementById('updateLink');
       link.style.display = 'block';
       link.textContent = '⬆ Доступно обновление v' + info.update_info.latest;
-      link.href = info.update_info.url || '#';
+      link.href = info.update_info.url || GITHUB_URL;
     }
   }catch(e){}
+
+  try{ await api('/api/rpc-reconnect', {method:'POST'}); }catch(e){}
 })();
 </script>
 </body>
 </html>""".replace("__VERSION__", __version__)
+
+# ------------------------- HTTP handler -------------------------
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -1453,6 +2088,13 @@ class Handler(BaseHTTPRequestHandler):
                     "default_dir": DEFAULT_SAVE_DIR,
                     "update_info": STATE.get("update_info"),
                 })
+        elif p == "/api/settings":
+            self._json({
+                "theme": STATE.get("theme", "dark"),
+                "discord_rpc": bool(STATE.get("discord_rpc", True)),
+                "use_venv": bool(STATE.get("use_venv", False)),
+                "model": STATE.get("model", OPENROUTER_MODEL),
+            })
         elif p == "/api/poll":
             with STATE["lock"]:
                 self._json({
@@ -1464,7 +2106,11 @@ class Handler(BaseHTTPRequestHandler):
                     "notification": STATE["notification"],
                     "update_info": STATE["update_info"],
                     "version": __version__,
+                    "rpc_ready": bool(STATE.get("rpc_ready")),
+                    "rpc_status_text": STATE.get("rpc_status_text", ""),
                 })
+        elif p == "/api/history":
+            self._json({"history": STATE["history"][-50:]})
         else:
             self._json({"error": "not found"}, 404)
 
@@ -1487,14 +2133,58 @@ class Handler(BaseHTTPRequestHandler):
                     notif = STATE["notification"]
                     if notif:
                         save_last_notif(notif["text"], acked=True)
-                        slog(f"Пользователь подтвердил: {notif['text'][:60]!r}")
                     STATE["notification"] = None
                 self._json({"ok": True})
             elif p == "/api/select-script": self._select_script()
             elif p == "/api/pick-dir":      self._pick_dir()
             elif p == "/api/build-zip":     self._build_zip()
-            else: self._json({"error": "not found"}, 404)
+            elif p == "/api/ai":
+                data = self._read_json()
+                res = ai_generate(data.get("prompt", ""), data.get("model"))
+                self._json(res)
+            elif p == "/api/settings":
+                data = self._read_json()
+                if "theme" in data:
+                    STATE["theme"] = "light" if data["theme"] == "light" else "dark"
+                if "discord_rpc" in data:
+                    STATE["discord_rpc"] = bool(data["discord_rpc"])
+                    if STATE["discord_rpc"]:
+                        if _init_rpc():
+                            rpc_activity_idle()
+                if "use_venv" in data:
+                    STATE["use_venv"] = bool(data["use_venv"])
+                if "model" in data and data["model"]:
+                    STATE["model"] = str(data["model"])
+                self._json({"ok": True})
+            elif p == "/api/rpc-reconnect":
+                with STATE["rpc_lock"]:
+                    if STATE.get("rpc"):
+                        try: STATE["rpc"].close()
+                        except Exception: pass
+                        STATE["rpc"] = None
+                if STATE.get("discord_rpc"):
+                    _init_rpc()
+                    if STATE.get("rpc_ready"):
+                        rpc_activity_idle()
+                self._json({"ok": True, "ready": bool(STATE.get("rpc_ready"))})
+            elif p == "/api/rpc-activity":
+                data = self._read_json()
+                kind = data.get("kind", "")
+                project = data.get("project") or STATE.get("project_name") or "my_project"
+                script = data.get("script") or "my_script"
+                if kind == "project":
+                    STATE["project_name"] = project
+                    if STATE.get("discord_rpc"):
+                        rpc_activity_project(project)
+                elif kind == "run":
+                    STATE["project_name"] = project
+                    if STATE.get("discord_rpc"):
+                        rpc_activity_run(script)
+                self._json({"ok": True})
+            else:
+                self._json({"error": "not found"}, 404)
         except Exception as e:
+            file_log(f"Ошибка обработки {p}: {e}\n{traceback.format_exc()}")
             self._json({"ok": False, "error": str(e)}, 500)
 
     def _upload(self):
@@ -1517,10 +2207,17 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json({"ok": False, "error": f"Ошибка распаковки: {e}"}, 400); return
             py_files = []
+            req_deps = []
             for root, _, files in os.walk(extract):
                 for fn in files:
                     if fn.endswith(".py"):
                         py_files.append(os.path.join(root, fn))
+                    if fn.lower() == "requirements.txt":
+                        try:
+                            with open(os.path.join(root, fn), "r", encoding="utf-8", errors="ignore") as rf:
+                                req_deps = parse_requirements(rf.read())
+                        except Exception:
+                            pass
             if not py_files:
                 self._json({"ok": False, "error": "В архиве нет .py"}, 400); return
             with STATE["lock"]:
@@ -1530,6 +2227,7 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["script_content"] = ""
                 STATE["work_dir"] = None
                 STATE["log_lines"] = []
+                STATE["req_file_deps"] = req_deps
             if len(py_files) == 1:
                 self._activate(py_files[0], extract)
                 self._json({
@@ -1556,6 +2254,7 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["script_content"] = load_script_content(path)
                 STATE["script_files"] = []
                 STATE["log_lines"] = []
+                STATE["req_file_deps"] = []
             self._json({"ok": True, "name": filename, "display_path": path})
 
     def _activate(self, path, base):
@@ -1566,10 +2265,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def _check_deps(self):
         content = STATE.get("script_content", "")
-        if not content:
+        reqs = list(STATE.get("req_file_deps", []))
+        if not content and not reqs:
             self._json({"ok": False, "error": "Нет скрипта", "missing": []}); return
-        missing = detect_imports(content)
-        self._json({"ok": True, "missing": [import_to_package(m) for m in missing], "raw": missing})
+        missing = set()
+        if content:
+            for m in detect_imports(content):
+                missing.add(import_to_package(m))
+        for r in reqs:
+            pkg_name = normalize_pkg_name(r)
+            # проверить через importlib.metadata
+            installed_ver = _installed_version(pkg_name)
+            if not installed_ver or not version_matches(installed_ver, r):
+                missing.add(r)
+        self._json({"ok": True, "missing": sorted(missing)})
 
     def _install(self):
         data = self._read_json()
@@ -1577,18 +2286,32 @@ class Handler(BaseHTTPRequestHandler):
         if not pkgs:
             self._json({"ok": False, "error": "Пусто"}, 400); return
         log(f"📦 pip install {' '.join(pkgs)}", "info")
-        set_status("Установка пакетов...", "yellow", True)
+        set_status("Установка пакетов...", "yellow", True, stage=2)
+        python_exe = sys.executable
+        if STATE.get("use_venv") and STATE.get("work_dir"):
+            vpy = ensure_venv(STATE["work_dir"])
+            if vpy:
+                python_exe = vpy
         try:
-            proc = subprocess.run([sys.executable, "-m", "pip", "install", *pkgs],
+            proc = subprocess.run([python_exe, "-m", "pip", "install", *pkgs],
                                   capture_output=True, text=True, timeout=600)
             if proc.returncode == 0:
                 log("✓ Успешно установлено", "success")
                 set_status("Готов", "green", False)
+                file_log(f"pip install ok: {pkgs}")
                 self._json({"ok": True})
             else:
-                log("✗ Ошибка установки:\n" + proc.stderr[-2000:], "error")
+                err = proc.stderr[-2000:]
+                hint = ""
+                if "Could not find a version" in err:
+                    hint = " (нет такого пакета или версии / нет сети)"
+                elif "Permission" in err or "denied" in err.lower():
+                    hint = " (нет прав — попробуйте --user или запустите от администратора)"
+                elif "conflict" in err.lower():
+                    hint = " (конфликт версий пакетов)"
+                log("✗ Ошибка установки:\n" + err + hint, "error")
                 set_status("Ошибка", "red", False)
-                self._json({"ok": False, "error": proc.stderr[-2000:]})
+                self._json({"ok": False, "error": err + hint})
         except Exception as e:
             log(f"✗ {e}", "error"); set_status("Ошибка", "red", False)
             self._json({"ok": False, "error": str(e)})
@@ -1599,12 +2322,20 @@ class Handler(BaseHTTPRequestHandler):
         if STATE.get("process"):
             self._json({"ok": False, "error": "Уже выполняется"}, 400); return
         with STATE["lock"]: STATE["log_lines"] = []
-        set_status("Выполняется...", "yellow", True)
+        set_status("Выполняется...", "yellow", True, stage=3)
+
+        python_exe = sys.executable
+        if STATE.get("use_venv") and STATE.get("work_dir"):
+            vpy = ensure_venv(STATE["work_dir"])
+            if vpy:
+                python_exe = vpy
+                log(f"🐍 Используется venv: {vpy}", "muted")
 
         def runner():
+            start_ts = datetime.now()
             try:
                 proc = subprocess.Popen(
-                    [sys.executable, "-u", STATE["script_path"]],
+                    [python_exe, "-u", STATE["script_path"]],
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     cwd=STATE["work_dir"], text=True, encoding="utf-8",
                     errors="replace", bufsize=1,
@@ -1618,19 +2349,43 @@ class Handler(BaseHTTPRequestHandler):
                 if proc.returncode != 0:
                     m = re.search(r"ModuleNotFoundError: No module named '([^']+)'", full)
                     if m:
-                        pkg = import_to_package(m.group(1).split(".")[0])
+                        mod = m.group(1).split(".")[0]
+                        pkg = import_to_package(mod)
                         with STATE["lock"]:
                             STATE["pending_install_prompt"] = {"package": pkg}
-                        log(f"⚠ Не найдена библиотека: {pkg}", "warn")
+                        hint = ""
+                        if mod != pkg:
+                            hint = f" (возможно, пакет называется {pkg})"
+                        log(f"⚠ Не найдена библиотека: {mod}{hint}", "warn")
                         set_status("Не хватает библиотеки", "red", False)
+                        STATE["history"].append({
+                            "time": start_ts.strftime("%Y-%m-%d %H:%M:%S"),
+                            "script": os.path.basename(STATE["script_path"] or ""),
+                            "rc": proc.returncode, "ok": False,
+                            "error": f"ModuleNotFoundError: {mod}"
+                        })
+                        save_history()
                         return
                     log(f"✗ Код выхода: {proc.returncode}", "error")
                     set_status(f"Код {proc.returncode}", "red", False)
+                    STATE["history"].append({
+                        "time": start_ts.strftime("%Y-%m-%d %H:%M:%S"),
+                        "script": os.path.basename(STATE["script_path"] or ""),
+                        "rc": proc.returncode, "ok": False, "error": "exit code"
+                    })
+                    save_history()
                 else:
                     log("✓ Скрипт завершён успешно", "success")
                     set_status("Успешно", "green", False)
+                    STATE["history"].append({
+                        "time": start_ts.strftime("%Y-%m-%d %H:%M:%S"),
+                        "script": os.path.basename(STATE["script_path"] or ""),
+                        "rc": 0, "ok": True
+                    })
+                    save_history()
             except Exception as e:
                 log(f"✗ {e}", "error"); set_status("Ошибка", "red", False)
+                file_log(f"Ошибка запуска: {e}")
 
         threading.Thread(target=runner, daemon=True).start()
         self._json({"ok": True})
@@ -1692,7 +2447,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _build_zip(self):
         data = self._read_json()
-        name = safe_dirname(data.get("name", "my_script"))
+        project = safe_dirname(data.get("project", "my_project"))
+        script_name = safe_dirname(data.get("name", "my_script"))
         code = data.get("code", "")
         deps_raw = data.get("deps", "")
         target = (data.get("dir") or "").strip()
@@ -1706,10 +2462,10 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._json({"ok": False, "error": f"Не удалось создать папку: {e}"}, 400); return
 
-        deps_lines = [ln.strip() for ln in deps_raw.splitlines() if ln.strip()]
+        deps_lines = parse_requirements(deps_raw)
         req_txt = "\n".join(deps_lines) + ("\n" if deps_lines else "")
 
-        zip_name = f"{name}.zip"
+        zip_name = f"{project}.zip"
         zip_path = os.path.join(target_dir, zip_name)
         base, ext = os.path.splitext(zip_path)
         i = 1
@@ -1719,16 +2475,17 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr(f"{name}.py", code)
+                zf.writestr(f"{script_name}.py", code)
                 if req_txt:
                     zf.writestr("requirements.txt", req_txt)
                 readme = (
-                    f"# {name}\n\n"
+                    f"# {project}\n\n"
+                    f"Скрипт: {script_name}.py\n\n"
                     f"Сгенерировано PythonHelper v{__version__} {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
                     f"## Установка зависимостей\n"
                     f"```\npip install -r requirements.txt\n```\n\n"
                     f"## Запуск\n"
-                    f"```\npython {name}.py\n```\n"
+                    f"```\npython {script_name}.py\n```\n"
                 )
                 zf.writestr("README.md", readme)
         except Exception as e:
@@ -1740,7 +2497,78 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+def cli():
+    parser = argparse.ArgumentParser(description="PythonHelper")
+    parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--install", action="store_true")
+    parser.add_argument("--run", action="store_true")
+    parser.add_argument("--venv", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--requirements", default="")
+    parser.add_argument("--timeout", type=int, default=0)
+    parser.add_argument("script", nargs="?")
+    return parser.parse_args()
+
 def main():
+    args = cli()
+
+    load_config()
+    load_history()
+
+    if args.venv:
+        STATE["use_venv"] = True
+    if args.timeout:
+        STATE["timeout_sec"] = args.timeout
+
+    if args.script:
+        path = os.path.abspath(args.script)
+        if not os.path.isfile(path):
+            print(f"Файл не найден: {path}"); sys.exit(1)
+        STATE["script_path"] = path
+        STATE["work_dir"] = os.path.dirname(path)
+        STATE["script_content"] = load_script_content(path)
+        if args.requirements and os.path.isfile(args.requirements):
+            try:
+                with open(args.requirements, "r", encoding="utf-8") as f:
+                    STATE["req_file_deps"] = parse_requirements(f.read())
+            except Exception:
+                pass
+
+        missing = detect_imports(STATE["script_content"])
+        extra = []
+        for r in STATE["req_file_deps"]:
+            pkg_name = normalize_pkg_name(r)
+            iv = _installed_version(pkg_name)
+            if not iv or not version_matches(iv, r):
+                extra.append(r)
+        all_missing = sorted(set([import_to_package(m) for m in missing] + extra))
+
+        if args.check_only:
+            print("Отсутствуют:", all_missing or "нет")
+            sys.exit(0)
+
+        if args.dry_run:
+            print("Dry-run. Будет установлено:")
+            for p in all_missing:
+                print("  pip install", p)
+            sys.exit(0)
+
+        if args.install and all_missing:
+            py = sys.executable
+            if STATE["use_venv"]:
+                vpy = ensure_venv(STATE["work_dir"])
+                if vpy: py = vpy
+            subprocess.run([py, "-m", "pip", "install", *all_missing])
+            sys.exit(0)
+
+        if args.run:
+            py = sys.executable
+            if STATE["use_venv"]:
+                vpy = ensure_venv(STATE["work_dir"])
+                if vpy: py = vpy
+            sys.exit(subprocess.call([py, path], cwd=STATE["work_dir"]))
+
     def update_checker():
         info = check_github_update()
         if info:
@@ -1752,15 +2580,19 @@ def main():
     threading.Thread(target=update_checker, daemon=True).start()
 
     threading.Thread(target=notif_worker, daemon=True).start()
+    threading.Thread(target=rpc_worker, daemon=True).start()
 
-    server = ThreadedHTTPServer((HOST, PORT), Handler)
-    url = f"http://{HOST}:{PORT}/"
+    if STATE.get("discord_rpc", True):
+        if _init_rpc():
+            rpc_activity_idle()
+
+    server = ThreadedHTTPServer((HOST, args.port), Handler)
+    url = f"http://{HOST}:{args.port}/"
     print("=" * 60)
     print(f"  🐍 PythonHelper v{__version__}")
     print(f"  Откройте: {url}")
     print(f"  GitHub: {GITHUB_URL}")
-    print(f"  NOTIF: {NOTIF_URL}")
-    print(f"  Кэш: {NOTIF_CACHE_FILE}")
+    print(f"  Лог: {LOG_FILE}")
     print("=" * 60)
     try: webbrowser.open(url)
     except Exception: pass
@@ -1769,6 +2601,12 @@ def main():
     except KeyboardInterrupt:
         print("\nОстановка...")
         cleanup_temp()
+        try:
+            with STATE["rpc_lock"]:
+                if STATE.get("rpc"):
+                    STATE["rpc"].close()
+        except Exception:
+            pass
         server.shutdown()
 
 if __name__ == "__main__":
